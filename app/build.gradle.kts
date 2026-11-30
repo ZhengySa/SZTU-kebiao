@@ -28,8 +28,8 @@ android {
         applicationId = "com.classflow.timetable"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }
@@ -122,6 +122,10 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     // 小组件刷新不再用 WorkManager：延迟任务在 MIUI 上会被后台清理丢掉，
     // 改成 updatePeriodMillis 系统轮询 + AlarmManager 午夜闹钟，见 WidgetRefreshScheduler
+    //
+    // 但「每周日自动同步课表」要用：它需要在有网时才跑、失败了能退避重试、
+    // 进程被杀了还能接着做——这三件广播和闹钟都给不了。
+    implementation(libs.androidx.work.runtime.ktx)
 
     implementation(libs.androidx.glance.appwidget)
     implementation(libs.androidx.glance.material3)

@@ -60,6 +60,8 @@ data class ImportOutcome(
     val updatedCourses: Int = 0,
     /** 这次补回教室的时段数 —— 老数据只有课程级地点、时段是空的那种。 */
     val repairedSessions: Int = 0,
+    /** 以教务为准同步时，删掉的多余时段数（调课后留下的旧时间）。 */
+    val removedSessions: Int = 0,
 )
 
 /** 解析器的原始产出（还没做冲突检测）。 */

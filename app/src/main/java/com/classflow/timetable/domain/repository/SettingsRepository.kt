@@ -17,4 +17,7 @@ interface SettingsRepository {
 
     /** 打开 / 收起某个底部入口。[NavTab.fixed] 的项会被忽略（设置不允许隐藏）。 */
     suspend fun setBottomTabVisible(tab: NavTab, visible: Boolean)
+
+    /** 每周日自动同步课表的开关。 */
+    suspend fun setAutoSyncEnabled(enabled: Boolean)
 }

@@ -138,6 +138,10 @@ interface CourseSessionDao {
     @Query("DELETE FROM course_session WHERE course_id = :courseId")
     suspend fun deleteByCourse(courseId: Long)
 
+    /** 删单个时段：教务调课后，那一节已经不存在了。 */
+    @Query("DELETE FROM course_session WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
     /**
      * 还有多少时段的教室是空的。
      *
@@ -172,6 +176,9 @@ interface ImportSourceDao {
 
     @Query("SELECT * FROM import_source ORDER BY imported_at DESC")
     fun observeAll(): Flow<List<ImportSourceEntity>>
+
+    @Query("SELECT * FROM import_source WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): ImportSourceEntity?
 
     @Insert
     suspend fun insert(entity: ImportSourceEntity): Long

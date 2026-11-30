@@ -37,6 +37,7 @@ class SettingsRepositoryImpl @Inject constructor(
         val backdropStrength = stringPreferencesKey("backdrop_strength")
         val homeTab = stringPreferencesKey("home_tab")
         val bottomTabs = stringPreferencesKey("bottom_tabs")
+        val autoSyncEnabled = booleanPreferencesKey("auto_sync_enabled")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -52,6 +53,7 @@ class SettingsRepositoryImpl @Inject constructor(
                 backdropStrength = BackdropStrength.safeOf(prefs[Keys.backdropStrength]),
                 homeTab = NavTab.safeOf(prefs[Keys.homeTab]) ?: NavTab.TODAY,
                 bottomTabs = NavTab.decode(prefs[Keys.bottomTabs]),
+                autoSyncEnabled = prefs[Keys.autoSyncEnabled] ?: true,
             )
         }
 
@@ -79,6 +81,10 @@ class SettingsRepositoryImpl @Inject constructor(
 
     override suspend fun setHomeTab(tab: NavTab) {
         context.dataStore.edit { it[Keys.homeTab] = tab.name }
+    }
+
+    override suspend fun setAutoSyncEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.autoSyncEnabled] = enabled }
     }
 
     override suspend fun setBottomTabVisible(tab: NavTab, visible: Boolean) {

@@ -93,6 +93,7 @@ class SettingsViewModel @Inject constructor(
     private val clock: AppClock,
     private val accountStore: com.classflow.timetable.data.local.SztuAccountStore,
     pomodoroEngine: com.classflow.timetable.pomodoro.PomodoroEngine,
+    private val autoSync: com.classflow.timetable.sync.AutoSyncBootstrap,
     @ApplicationContext private val context: android.content.Context,
 ) : ViewModel() {
 
@@ -115,6 +116,10 @@ class SettingsViewModel @Inject constructor(
      */
     val sztuSemesterName: StateFlow<String> = accountStore.semesterName
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
+
+    /** 上次自动同步的时间（0 表示从没跑过）。 */
+    val lastAutoSyncAt: StateFlow<Long> = accountStore.autoSyncAt
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
 
     /** 情侣课表：导过谁的课表，用来在设置里显示状态。 */
     val partnerUsername: StateFlow<String> = accountStore.partnerUsername
@@ -171,6 +176,20 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setBottomTabVisible(tab, visible) }
     }
 
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAutoSyncEnabled(enabled)
+            // 刚打开时如果这周还没同步过，立刻补一次；关掉只影响下一次触发，
+            // 已经排进队列的那次不必去打扰它
+            if (enabled) autoSync.start(context)
+        }
+    }
+
+    /** 设置页的「立即更新」：不管到没到期，现在就拉一次。 */
+    fun syncNow() {
+        autoSync.syncNow(context)
+    }
+
     /** 桌面图标：alias 的启用状态存在 PackageManager 里，不在 DataStore，所以要现查一遍。 */
     private val _launcherIcon = MutableStateFlow(LauncherIconManager.current(context))
     val launcherIcon: StateFlow<LauncherIcon> = _launcherIcon.asStateFlow()
@@ -221,6 +240,7 @@ fun SettingsScreen(
     val semester by viewModel.semester.collectAsStateWithLifecycle()
     val sztuSemester by viewModel.sztuSemesterName.collectAsStateWithLifecycle()
     val pomodoro by viewModel.pomodoro.collectAsStateWithLifecycle()
+    val lastAutoSync by viewModel.lastAutoSyncAt.collectAsStateWithLifecycle()
     val palette = LocalGlassPalette.current
     var permissionHint by remember { mutableStateOf(false) }
 
@@ -288,6 +308,27 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .clickable(onClick = viewModel::forgetSztuLogin)
                         .padding(start = 6.dp, top = 2.dp, bottom = 2.dp),
+                )
+            }
+
+            GlassSection(palette, "自动更新") {
+                AutoSyncSwitchRow(
+                    palette = palette,
+                    enabled = settings.autoSyncEnabled,
+                    onChange = viewModel::setAutoSyncEnabled,
+                )
+                GlassRow(
+                    palette = palette,
+                    title = "立即检查更新",
+                    subtitle = if (lastAutoSync <= 0L) {
+                        "还没自动同步过 · 登录学校账号后每周日自动拉"
+                    } else {
+                        "上次自动同步 " + java.time.Instant.ofEpochMilli(lastAutoSync)
+                            .atZone(java.time.ZoneId.systemDefault())
+                            .format(java.time.format.DateTimeFormatter.ofPattern("M-d HH:mm"))
+                    },
+                    onClick = viewModel::syncNow,
+                    last = true,
                 )
             }
 
@@ -794,6 +835,46 @@ private fun GlassRow(
                 color = palette.textPrimary.copy(alpha = 0.06f),
             )
         }
+    }
+}
+
+/**
+ * 「每周日自动同步」的开关行。
+ *
+ * 副标题把"不用你点确认"写明：这是用户唯一会担心的点
+ * ——"自动改我的课表，会不会把我自己加的东西弄没"。
+ */
+@Composable
+private fun AutoSyncSwitchRow(
+    palette: GlassPalette,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("每周日自动同步", color = palette.textPrimary, fontSize = 15.sp)
+                Text(
+                    "周日中午拉一次教务课表，调课直接改过来，不再问你",
+                    color = palette.textTertiary,
+                    fontSize = 11.sp,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onChange,
+                colors = SwitchDefaults.colors(checkedTrackColor = palette.accent),
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(start = 18.dp),
+            color = palette.textPrimary.copy(alpha = 0.06f),
+        )
     }
 }
 

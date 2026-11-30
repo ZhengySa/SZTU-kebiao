@@ -44,6 +44,9 @@ class SztuAccountStore @Inject constructor(
         val LAST_SYNC = longPreferencesKey("sztu_last_sync")
         // 上次尝试「自动补教室」的时间。补不上（比如教务自己没写教室）时别每次启动都去敲一遍
         val ROOM_REPAIR_AT = longPreferencesKey("sztu_room_repair_at")
+        // 上次「每周日自动同步」的时间。单独记，不能复用 LAST_SYNC：
+        // 用户周中手动同步过一次并不代表这周的自动同步已经做过了。
+        val AUTO_SYNC_AT = longPreferencesKey("sztu_auto_sync_at")
         // 情侣课表：只记「谁的课表 + 会话」，不记密码
         val PARTNER_USERNAME = stringPreferencesKey("sztu_partner_username")
         val PARTNER_COOKIES = stringPreferencesKey("sztu_partner_cookies")
@@ -76,6 +79,16 @@ class SztuAccountStore @Inject constructor(
 
     /** 上次尝试自动补教室的时间戳（0 表示从没试过）。 */
     suspend fun lastRoomRepairAt(): Long = dataStore.data.first()[Keys.ROOM_REPAIR_AT] ?: 0L
+
+    /** 上次自动同步的时间戳（0 表示从没自动同步过）。 */
+    suspend fun lastAutoSyncAt(): Long = dataStore.data.first()[Keys.AUTO_SYNC_AT] ?: 0L
+
+    /** 设置页要显示「上次自动同步」，所以要一条能跟着变的流。 */
+    val autoSyncAt: Flow<Long> = dataStore.data.map { it[Keys.AUTO_SYNC_AT] ?: 0L }
+
+    suspend fun markAutoSync(at: Long = System.currentTimeMillis()) {
+        dataStore.edit { it[Keys.AUTO_SYNC_AT] = at }
+    }
 
     suspend fun markRoomRepairAttempt(at: Long = System.currentTimeMillis()) {
         dataStore.edit { prefs -> prefs[Keys.ROOM_REPAIR_AT] = at }

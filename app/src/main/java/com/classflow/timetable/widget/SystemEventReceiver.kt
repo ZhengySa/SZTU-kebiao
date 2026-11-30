@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.classflow.timetable.reminder.ReminderScheduler
+import com.classflow.timetable.sync.AutoSyncScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +39,8 @@ class SystemEventReceiver : BroadcastReceiver() {
         }
 
         WidgetRefreshScheduler.ensureScheduled(app)
+        // 每周日的自动同步也挂在 AlarmManager 上，重启/升级后同样会丢
+        AutoSyncScheduler.ensureScheduled(app)
 
         // goAsync 让广播活到协程结束，避免 onReceive 返回后进程被回收导致刷新做一半
         val pendingResult = goAsync()

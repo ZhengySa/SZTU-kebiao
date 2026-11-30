@@ -195,7 +195,7 @@ class TimetableRepositoryImpl @Inject constructor(
         val outcome = db.withTransaction {
             val now = System.currentTimeMillis()
 
-            val existingByName = if (mode == ImportMode.MERGE) {
+            val existingByName = if (mode == ImportMode.MERGE || mode == ImportMode.SYNC) {
                 courseDao.getAllInSemester(semesterId, ownerKey).associateBy { it.name }
             } else {
                 emptyMap()
@@ -219,7 +219,12 @@ class TimetableRepositoryImpl @Inject constructor(
             var insertedSessions = 0
             var updatedCourses = 0
             var repairedSessions = 0
+            var removedSessions = 0
             var skipped = 0
+
+            // 「以教务为准」只对教务自己写进来的课生效（CSV / ICS / 手动新建都不算）。
+            val providerSource = mode == ImportMode.SYNC &&
+                sourceType == ImportSourceType.PROVIDER
 
             courses.forEachIndexed { index, imported ->
                 if (imported.sessions.isEmpty()) {
@@ -235,6 +240,14 @@ class TimetableRepositoryImpl @Inject constructor(
                     // 那些课的教室只存在课程级，时段的 location_override 是空的，
                     // 用户重新同步多少次都还是「地点待填」，只能自己一个个手输。
                     // 具体补哪些由 SessionMergePlan 决定（只补空地点、不删不改用户填过的）。
+                    // 这门课本身是不是教务写进来的？
+                    // 只有教务的课才允许被教务删时段 —— 用户手建的、CSV/ICS 导入的课
+                    // 哪怕跟教务某门课同名，也不能因为教务没写就把它清掉。
+                    val courseFromProvider = existing.importSourceId?.let { id ->
+                        importSourceDao.getById(id)?.type == ImportSourceType.PROVIDER.name
+                    } ?: false
+                    val prune = providerSource && courseFromProvider
+
                     val oldSessions = sessionDao.getByCourse(existing.id)
                     val plan = SessionMergePlan.plan(
                         existing = oldSessions.map {
@@ -244,9 +257,12 @@ class TimetableRepositoryImpl @Inject constructor(
                                 startSlot = it.startSlot,
                                 endSlot = it.endSlot,
                                 location = it.locationOverride,
+                                weekMask = it.weekMask,
                             )
                         },
                         incoming = imported.sessions,
+                        pruneStale = prune,
+                        syncWeeks = prune,
                     )
                     var touched = false
 
@@ -255,12 +271,30 @@ class TimetableRepositoryImpl @Inject constructor(
                         touched = true
                     }
 
+                    // 调课的残留：教务里已经没有这个时间了，删掉。
+                    // 与下面的插入互不冲突（stale 的定义就是"不在 incoming 里"）。
+                    plan.stales.forEach { sessionId ->
+                        sessionDao.deleteById(sessionId)
+                        removedSessions++
+                        touched = true
+                    }
+
                     plan.patches.forEach { patch ->
-                        oldSessions.firstOrNull { it.id == patch.sessionId }?.let { session ->
-                            sessionDao.update(
-                                session.copy(locationOverride = patch.location, updatedAt = now),
-                            )
+                        val session = oldSessions.firstOrNull { it.id == patch.sessionId }
+                            ?: return@forEach
+                        var next = session
+                        if (patch.location != null) {
+                            next = next.copy(locationOverride = patch.location)
                             repairedSessions++
+                        }
+                        if (patch.weeks != null) {
+                            next = next.copy(
+                                weekMask = WeekMask.fromWeeks(patch.weeks).bits,
+                                weekRule = guessRule(patch.weeks).name,
+                            )
+                        }
+                        if (next !== session) {
+                            sessionDao.update(next.copy(updatedAt = now))
                             touched = true
                         }
                     }
@@ -341,6 +375,7 @@ class TimetableRepositoryImpl @Inject constructor(
                 mode = mode,
                 updatedCourses = updatedCourses,
                 repairedSessions = repairedSessions,
+                removedSessions = removedSessions,
             )
         }
         notifier.notifyScheduleChanged()

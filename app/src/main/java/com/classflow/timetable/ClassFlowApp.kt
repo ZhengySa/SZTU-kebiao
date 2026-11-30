@@ -5,6 +5,7 @@ import com.classflow.timetable.data.DataBootstrap
 import com.classflow.timetable.pomodoro.PomodoroEngine
 import com.classflow.timetable.reminder.NotificationHelper
 import com.classflow.timetable.reminder.ReminderScheduler
+import com.classflow.timetable.sync.AutoSyncBootstrap
 import com.classflow.timetable.widget.WidgetRefreshScheduler
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +31,10 @@ class ClassFlowApp : Application() {
     @Inject
     lateinit var pomodoroEngine: PomodoroEngine
 
+    /** 每周日自动同步课表的排程 + 补跑。 */
+    @Inject
+    lateinit var autoSync: AutoSyncBootstrap
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
@@ -39,6 +44,8 @@ class ClassFlowApp : Application() {
         NotificationHelper.ensureChannel(this)
         // 小组件每日刷新排程（幂等，已存在会被替换成新的下一次）
         WidgetRefreshScheduler.ensureScheduled(this)
+        // 自动同步：排好下一个周日，并补上这周错过的（闹钟被厂商策略掐掉时靠它兜底）
+        autoSync.start(this)
 
         appScope.launch {
             // 首次启动灌入 12 节默认时间 + 默认学期；幂等，重复调用无副作用

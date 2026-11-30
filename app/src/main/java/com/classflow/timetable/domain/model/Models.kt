@@ -71,4 +71,21 @@ data class CourseSession(
 
 enum class ImportSourceType { MANUAL, ICS, CSV, PROVIDER }
 
-enum class ImportMode { OVERWRITE, MERGE }
+enum class ImportMode {
+    /** 清空我的课表再写（TA 的不动）。手动「重新导入」时用。 */
+    OVERWRITE,
+
+    /** 只补不删：补空教室、插入新时段、保留用户手改。手动导入与补教室用。 */
+    MERGE,
+
+    /**
+     * 以教务为准：同名课程的多余时段会被删掉。
+     *
+     * 存在的唯一理由就是**调课**——教务把周三的课挪到周四，MERGE 只会新增周四，
+     * 周三那节就变成幽灵课，学生按它去教室扑空。SYNC 会把教务里已经没有的时段清掉。
+     *
+     * 只作用于「来自教务」的课程（见 [ImportSourceType.PROVIDER]）：
+     * 用户手建的课、从 CSV/ICS 导入的课一律按 MERGE 处理，绝不因为教务没写就删掉。
+     */
+    SYNC,
+}

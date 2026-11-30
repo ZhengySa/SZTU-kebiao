@@ -52,9 +52,9 @@ import java.time.LocalDate
  * 三处尺寸都是算出来的，不写死：
  *  1. 节次格高度 = 可用高度 / 节次数（15 节的学校会自动压到 ~42dp）
  *  2. 每天列宽   = (可用宽度 - 节次栏) / 7
- *  3. 表头高度   = 40dp（两行小字，够放"周一 / 10/26"）
+ *  3. 表头高度   = 46dp（两行：周几 + 月/日）
  */
-private val HeaderHeight: Dp = 38.dp
+private val HeaderHeight: Dp = 46.dp
 private val TimeColumnWidth: Dp = 28.dp
 
 /** 节次格高度下限：再矮就放不下课程名了，此时允许纵向滚动。 */
@@ -175,18 +175,30 @@ private fun DayHeaderCell(width: Dp, day: Int, date: LocalDate, isToday: Boolean
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
+            /*
+             * 两行都要显式给 lineHeight。
+             *
+             * 之前这里只设 fontSize，行高沿用字体默认值（1.2 倍往上），
+             * 加上 Column 的 1dp 间距，两行在 38dp 的表头里放不下，
+             * 第二行的下半截被父容器裁掉 —— 看起来就像"只有周几，没有日期"。
+             * 现在行高自己钉住，加上表头加高到 46dp，日期完整可见。
+             */
             Text(
                 text = WEEK_SHORT[day - 1],
                 fontSize = 9.5.sp,
+                lineHeight = 11.sp,
                 fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
                 color = if (isToday) palette.accent else palette.textTertiary,
                 maxLines = 1,
             )
             Text(
                 text = "${date.monthValue}/${date.dayOfMonth}",
-                fontSize = 9.sp,
-                fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (isToday) palette.accent else palette.textTertiary.copy(alpha = 0.75f),
+                fontSize = 10.5.sp,
+                lineHeight = 13.sp,
+                fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+                // 日期是用户真正要读的信息（"今天几号 / 这周几号考试"），
+                // 之前压在 tertiary 的 75% 透明度上，扫一眼根本读不出来
+                color = if (isToday) palette.accent else palette.textSecondary,
                 maxLines = 1,
             )
         }

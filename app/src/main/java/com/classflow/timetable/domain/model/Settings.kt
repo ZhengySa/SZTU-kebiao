@@ -109,6 +109,13 @@ data class AppSettings(
      * 不跟着用户点击开关的先后乱跳。
      */
     val bottomTabs: Set<NavTab> = NavTab.default.toSet(),
+    /**
+     * 每周日自动从教务拉一次课表并直接写进来。
+     *
+     * 默认开：调课是学校单方面动作，学生不问就不知道；等到上课走错教室才发现太晚。
+     * 关掉之后仍然可以在设置里手动同步。
+     */
+    val autoSyncEnabled: Boolean = true,
 )
 
 /** 学期设置的编辑草稿（保存前允许非法值，由 UI 校验）。 */

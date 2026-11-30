@@ -139,6 +139,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- 每周日中午：拉一次教务课表，直接写进来（调课要能跟得上） -->
+        <receiver
+            android:name=".sync.AutoSyncTickReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.classflow.timetable.action.WEEKLY_SYNC" />
+            </intent-filter>
+        </receiver>
+
         <!-- 课前提醒闹钟到点 -->
         <receiver
             android:name=".reminder.ReminderReceiver"

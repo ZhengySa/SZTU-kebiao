@@ -12,4 +12,7 @@
     <!-- 番茄钟 -->
     <string name="pomodoro_channel_name">番茄钟</string>
     <string name="pomodoro_channel_description">专注或休息结束时提醒你，可单独关闭</string>
+    <!-- 课表自动同步 -->
+    <string name="sync_channel_name">课表更新</string>
+    <string name="sync_channel_description">每周日自动同步课表后的结果通知，可在这里关掉</string>
 </resources>

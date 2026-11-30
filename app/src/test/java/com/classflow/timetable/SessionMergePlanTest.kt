@@ -110,4 +110,100 @@ class SessionMergePlanTest {
         assertTrue("时间对不上就不该改旧记录", plan.patches.isEmpty())
         assertEquals("应该新增一个时段", 1, plan.inserts.size)
     }
+
+    // ---------- 自动同步（SYNC）----------
+
+    /*
+     * 下面这几条针对的是调课：
+     * 教务把周三 3-4 节挪到周四 3-4 节，手动「合并」只会新增周四、
+     * 周三那节永远留着 —— 学生按旧课表去教室直接扑空。
+     */
+
+    private fun existingWithWeeks(
+        id: Long,
+        day: Int,
+        start: Int,
+        end: Int,
+        weeks: IntRange = 1..16,
+        location: String? = null,
+    ) = SessionMergePlan.Existing(
+        id = id,
+        dayOfWeek = day,
+        startSlot = start,
+        endSlot = end,
+        location = location,
+        weekMask = com.classflow.timetable.domain.model.WeekMask.fromWeeks(weeks.toSet()).bits,
+    )
+
+    @Test
+    fun `以教务为准时 调课后旧的那节会被清掉`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(existingWithWeeks(id = 1, day = 3, start = 3, end = 4)),
+            incoming = listOf(incoming(day = 4, start = 3, end = 4, location = "C-5-215")),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertEquals("周三那节该被删", listOf(1L), plan.stales)
+        assertEquals("周四那节该被加上", 1, plan.inserts.size)
+        assertEquals(4, plan.inserts.single().dayOfWeek)
+    }
+
+    @Test
+    fun `手动合并永远不删时段`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(existingWithWeeks(id = 1, day = 3, start = 3, end = 4)),
+            incoming = listOf(incoming(day = 4, start = 3, end = 4)),
+        )
+
+        assertTrue("MERGE 模式下多出来的旧时段是用户自己的，不许动", plan.stales.isEmpty())
+    }
+
+    @Test
+    fun `以教务为准时 周次也跟着改`() {
+        // 同一时间，但教务把「1-16 周」改成「1-8 周」
+        val plan = SessionMergePlan.plan(
+            existing = listOf(existingWithWeeks(id = 7, day = 2, start = 5, end = 6, weeks = 1..16)),
+            incoming = listOf(
+                com.classflow.timetable.domain.imports.ImportedSession(
+                    dayOfWeek = 2,
+                    startSlot = 5,
+                    endSlot = 6,
+                    weeks = (1..8).toSet(),
+                ),
+            ),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertEquals(1, plan.patches.size)
+        assertEquals(7L, plan.patches.single().sessionId)
+        assertEquals((1..8).toSet(), plan.patches.single().weeks)
+    }
+
+    @Test
+    fun `周次没变就不该产生 patch`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(existingWithWeeks(id = 7, day = 2, start = 5, end = 6, weeks = 1..16)),
+            incoming = listOf(incoming(day = 2, start = 5, end = 6)),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertTrue("什么都没变，不该有 patch（否则每次同步都显示有更新）", plan.isEmpty)
+    }
+
+    @Test
+    fun `以教务为准也不会覆盖用户手填的教室`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(
+                existingWithWeeks(id = 1, day = 3, start = 3, end = 4, location = "临时换到 D-1-101"),
+            ),
+            incoming = listOf(incoming(day = 3, start = 3, end = 4, location = "C-5-215")),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertTrue("用户改过的地点是他的备注，教务的教室不许盖掉", plan.patches.isEmpty())
+    }
 }
