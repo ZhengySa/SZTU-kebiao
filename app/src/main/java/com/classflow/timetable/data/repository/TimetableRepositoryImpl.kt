@@ -166,9 +166,27 @@ class TimetableRepositoryImpl @Inject constructor(
                 course.id
             }
 
+            // 先留一份旧的：用来判断这次的教室是"用户改的"还是"原样保存"。
+            // 用户在编辑页只是把课程名改了个字，不该把所有教室都标成"手填"，
+            // 否则以后教务真改了教室，自动同步就再也跟不过来了。
+            val previous = sessionDao.getByCourse(id)
             sessionDao.deleteByCourse(id)
             if (sessions.isNotEmpty()) {
-                sessionDao.insertAll(sessions.map { it.toEntity(id, now) })
+                sessionDao.insertAll(
+                    sessions.map { session ->
+                        val old = previous.firstOrNull {
+                            it.dayOfWeek == session.dayOfWeek &&
+                                it.startSlot == session.startSlot &&
+                                it.endSlot == session.endSlot
+                        }
+                        val manual = when {
+                            old == null -> !session.locationOverride.isNullOrBlank()
+                            old.locationManual -> true
+                            else -> old.locationOverride?.trim() != session.locationOverride?.trim()
+                        }
+                        session.toEntity(id, now).copy(locationManual = manual)
+                    },
+                )
             }
             id
         }
@@ -258,6 +276,7 @@ class TimetableRepositoryImpl @Inject constructor(
                                 endSlot = it.endSlot,
                                 location = it.locationOverride,
                                 weekMask = it.weekMask,
+                                manualLocation = it.locationManual,
                             )
                         },
                         incoming = imported.sessions,
@@ -284,7 +303,8 @@ class TimetableRepositoryImpl @Inject constructor(
                             ?: return@forEach
                         var next = session
                         if (patch.location != null) {
-                            next = next.copy(locationOverride = patch.location)
+                            // 教务补上的教室：从此归属教务，下次它改了还能跟过来
+                            next = next.copy(locationOverride = patch.location, locationManual = false)
                             repairedSessions++
                         }
                         if (patch.weeks != null) {
@@ -318,12 +338,14 @@ class TimetableRepositoryImpl @Inject constructor(
                         touched = true
                     }
 
-                    // 所有时段现在地点一致的话，课程级地点也补上，列表页不用逐条翻
+                    // 课程级地点只在这门课所有时段同地点时才有意义。
+                    // 「人工智能算法导论」这种 1-9 周在 C-5-222、11/13/15 周在 C-5-360机房的课，
+                    // 挂任何一个单值都是在骗人 —— 有分歧就清空，让每个时段自己说。
                     val rooms = sessionDao.getByCourse(existing.id)
                         .map { it.locationOverride?.trim()?.takeIf(String::isNotEmpty) }
                     val shared = rooms.distinct().singleOrNull()
                         ?.takeIf { rooms.isNotEmpty() && rooms.all { room -> room != null } }
-                    if (shared != null && existing.defaultLocation != shared) {
+                    if (shared != existing.defaultLocation) {
                         courseDao.getById(existing.id)?.let { fresh ->
                             courseDao.update(fresh.copy(defaultLocation = shared, updatedAt = now))
                             touched = true

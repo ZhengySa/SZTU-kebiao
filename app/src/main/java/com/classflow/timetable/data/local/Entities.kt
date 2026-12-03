@@ -126,6 +126,15 @@ data class CourseSessionEntity(
     @ColumnInfo(name = "week_rule") val weekRule: String,
     @ColumnInfo(name = "week_mask") val weekMask: Long,
     @ColumnInfo(name = "location_override") val locationOverride: String? = null,
+    /**
+     * 这个地点是不是用户在编辑页自己改的。
+     *
+     * 没有这一位时，「教务给的教室」和「用户手填的教室」在库里长得一模一样，
+     * 自动同步就只能二选一：要么盖掉用户的备注，要么永远修不掉教务改过的教室。
+     * 现在分得清：手填的永不被覆盖，其余一律以教务为准。
+     */
+    @ColumnInfo(name = "location_manual", defaultValue = "0")
+    val locationManual: Boolean = false,
     @ColumnInfo(name = "note") val note: String? = null,
     @ColumnInfo(name = "created_at") val createdAt: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "updated_at") val updatedAt: Long = System.currentTimeMillis(),

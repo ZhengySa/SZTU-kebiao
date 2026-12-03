@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -70,6 +71,7 @@ import com.classflow.timetable.domain.model.NavTab
 import com.classflow.timetable.domain.model.ThemeMode
 import com.classflow.timetable.domain.repository.SettingsRepository
 import com.classflow.timetable.domain.repository.TimetableRepository
+import com.classflow.timetable.domain.usecase.AutoSyncUseCase
 import com.classflow.timetable.domain.usecase.WeekResolver
 import com.classflow.timetable.data.local.BackdropStore
 import com.classflow.timetable.reminder.NotificationHelper
@@ -94,6 +96,7 @@ class SettingsViewModel @Inject constructor(
     private val accountStore: com.classflow.timetable.data.local.SztuAccountStore,
     pomodoroEngine: com.classflow.timetable.pomodoro.PomodoroEngine,
     private val autoSync: com.classflow.timetable.sync.AutoSyncBootstrap,
+    private val autoSyncUseCase: com.classflow.timetable.domain.usecase.AutoSyncUseCase,
     @ApplicationContext private val context: android.content.Context,
 ) : ViewModel() {
 
@@ -120,6 +123,18 @@ class SettingsViewModel @Inject constructor(
     /** 上次自动同步的时间（0 表示从没跑过）。 */
     val lastAutoSyncAt: StateFlow<Long> = accountStore.autoSyncAt
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
+
+    /** 「立即检查更新」的过程状态：用户点下去之后必须有回应。 */
+    sealed interface SyncUiState {
+        object Idle : SyncUiState
+        object Running : SyncUiState
+        data class Ok(val text: String) : SyncUiState
+        data class NeedLogin(val text: String) : SyncUiState
+        data class Error(val text: String) : SyncUiState
+    }
+
+    private val _syncState = MutableStateFlow<SyncUiState>(SyncUiState.Idle)
+    val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
 
     /** 情侣课表：导过谁的课表，用来在设置里显示状态。 */
     val partnerUsername: StateFlow<String> = accountStore.partnerUsername
@@ -185,9 +200,42 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    /** 设置页的「立即更新」：不管到没到期，现在就拉一次。 */
+    /**
+     * 设置页的「立即检查更新」。
+     *
+     * 以前这里是丢一个 WorkManager 任务就返回：用户点完屏幕上什么都不发生，
+     * 网络慢、会话过期、开关关着，全都长得一样 —— 只能说是"失败了"。
+     * 现在直接在当前页面跑，跑完把结果写出来：改了什么 / 为什么没成 / 要不要去登录。
+     */
     fun syncNow() {
-        autoSync.syncNow(context)
+        if (_syncState.value is SyncUiState.Running) return
+        _syncState.value = SyncUiState.Running
+        viewModelScope.launch {
+            _syncState.value = when (val result = autoSyncUseCase(manual = true)) {
+                AutoSyncUseCase.Result.Skipped ->
+                    SyncUiState.Ok("已是最新，和教务一致。")
+
+                is AutoSyncUseCase.Result.NeedsLogin -> SyncUiState.NeedLogin(result.message)
+
+                AutoSyncUseCase.Result.Empty ->
+                    SyncUiState.Error("教务这次返回的是空课表，已跳过，没动你的课表。")
+
+                is AutoSyncUseCase.Result.Updated -> SyncUiState.Ok(summarize(result))
+
+                is AutoSyncUseCase.Result.Failed -> SyncUiState.Error(result.message)
+            }
+        }
+    }
+
+    private fun summarize(result: AutoSyncUseCase.Result.Updated): String {
+        val o = result.outcome
+        val parts = buildList {
+            if (o.insertedCourses > 0) add("新增 ${o.insertedCourses} 门课")
+            if (o.updatedCourses > 0) add("更新 ${o.updatedCourses} 门")
+            if (o.repairedSessions > 0) add("补上 ${o.repairedSessions} 个教室")
+            if (o.removedSessions > 0) add("改掉 ${o.removedSessions} 个时段")
+        }
+        return if (parts.isEmpty()) "已是最新，和教务一致。" else parts.joinToString("，")
     }
 
     /** 桌面图标：alias 的启用状态存在 PackageManager 里，不在 DataStore，所以要现查一遍。 */
@@ -241,6 +289,7 @@ fun SettingsScreen(
     val sztuSemester by viewModel.sztuSemesterName.collectAsStateWithLifecycle()
     val pomodoro by viewModel.pomodoro.collectAsStateWithLifecycle()
     val lastAutoSync by viewModel.lastAutoSyncAt.collectAsStateWithLifecycle()
+    val syncState by viewModel.syncState.collectAsStateWithLifecycle()
     val palette = LocalGlassPalette.current
     var permissionHint by remember { mutableStateOf(false) }
 
@@ -317,18 +366,12 @@ fun SettingsScreen(
                     enabled = settings.autoSyncEnabled,
                     onChange = viewModel::setAutoSyncEnabled,
                 )
-                GlassRow(
+                SyncNowRow(
                     palette = palette,
-                    title = "立即检查更新",
-                    subtitle = if (lastAutoSync <= 0L) {
-                        "还没自动同步过 · 登录学校账号后每周日自动拉"
-                    } else {
-                        "上次自动同步 " + java.time.Instant.ofEpochMilli(lastAutoSync)
-                            .atZone(java.time.ZoneId.systemDefault())
-                            .format(java.time.format.DateTimeFormatter.ofPattern("M-d HH:mm"))
-                    },
-                    onClick = viewModel::syncNow,
-                    last = true,
+                    state = syncState,
+                    lastAutoSync = lastAutoSync,
+                    onSync = viewModel::syncNow,
+                    onLogin = onOpenSztu,
                 )
             }
 
@@ -876,6 +919,115 @@ private fun AutoSyncSwitchRow(
             color = palette.textPrimary.copy(alpha = 0.06f),
         )
     }
+}
+
+/**
+ * 「立即检查更新」那一行。
+ *
+ * 这一版的重点不是长得好看，而是**点下去有回应**：
+ * 以前它只是往后台丢一个任务就返回，用户点完什么也看不见 ——
+ * 网络慢、会话过期、开关关着，全都长成"检查更新失败"。
+ * 现在结果直接写在这一行下面，需要登录时还给一个能点的入口。
+ */
+@Composable
+private fun SyncNowRow(
+    palette: GlassPalette,
+    state: SettingsViewModel.SyncUiState,
+    lastAutoSync: Long,
+    onSync: () -> Unit,
+    onLogin: () -> Unit,
+) {
+    val running = state is SettingsViewModel.SyncUiState.Running
+    val subtitle = if (lastAutoSync <= 0L) {
+        "还没自动同步过 · 登录学校账号后每周日自动拉"
+    } else {
+        "上次自动同步 " + java.time.Instant.ofEpochMilli(lastAutoSync)
+            .atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("M-d HH:mm"))
+    }
+
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = !running, onClick = onSync)
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (running) "正在检查更新…" else "立即检查更新",
+                    color = palette.textPrimary,
+                    fontSize = 15.sp,
+                )
+                Text(subtitle, color = palette.textTertiary, fontSize = 11.sp)
+            }
+            if (running) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = palette.accent,
+                )
+            } else {
+                Icon(
+                    Icons.Filled.ChevronRight,
+                    contentDescription = null,
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        when (state) {
+            SettingsViewModel.SyncUiState.Idle,
+            SettingsViewModel.SyncUiState.Running,
+            -> Unit
+
+            is SettingsViewModel.SyncUiState.Ok -> StatusLine(
+                text = state.text,
+                color = palette.accent,
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+            )
+
+            is SettingsViewModel.SyncUiState.Error -> StatusLine(
+                text = state.text,
+                color = palette.danger,
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+            )
+
+            is SettingsViewModel.SyncUiState.NeedLogin -> Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusLine(
+                    text = state.text,
+                    color = palette.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "去登录",
+                    color = palette.accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onLogin)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+
+        HorizontalDivider(
+            color = palette.textPrimary.copy(alpha = 0.06f),
+        )
+    }
+}
+
+@Composable
+private fun StatusLine(text: String, color: Color, modifier: Modifier = Modifier) {
+    Text(text = text, color = color, fontSize = 11.sp, modifier = modifier)
 }
 
 @Composable

@@ -57,9 +57,9 @@ class AutoSyncWorker(
             AutoSyncUseCase.Result.Empty,
             -> WorkResult.success()
 
-            AutoSyncUseCase.Result.SessionExpired -> {
+            is AutoSyncUseCase.Result.NeedsLogin -> {
                 // 这是唯一需要人来的情况，必须说出来，否则"每周自动更新"就悄悄失效了
-                NotificationHelper.notifySyncNeedsLogin(applicationContext)
+                NotificationHelper.notifySyncNeedsLogin(applicationContext, result.message)
                 WorkResult.success()
             }
 

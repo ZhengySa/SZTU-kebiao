@@ -129,7 +129,7 @@ object NotificationHelper {
     }
 
     /** 会话过期：这是自动同步唯一需要人的场景，说清"点进来登录一次就好"。 */
-    fun notifySyncNeedsLogin(context: Context) {
+    fun notifySyncNeedsLogin(context: Context, message: String? = null) {
         if (!hasPermission(context)) return
         ensureSyncChannel(context)
         post(
@@ -137,7 +137,8 @@ object NotificationHelper {
             channelId = SYNC_CHANNEL_ID,
             notificationId = SYNC_LOGIN_NOTIFICATION_ID,
             title = "课表这周没能自动更新",
-            body = "学校登录已过期。点进来在「同步学校教务系统」里登录一次，之后每周会自动更新。",
+            body = message?.takeIf { it.isNotBlank() }
+                ?: "学校登录已过期。点进来在「同步学校教务系统」里登录一次，之后每周会自动更新。",
             category = NotificationCompat.CATEGORY_STATUS,
             priority = NotificationCompat.PRIORITY_DEFAULT,
         )

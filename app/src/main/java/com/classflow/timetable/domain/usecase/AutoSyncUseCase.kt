@@ -16,13 +16,13 @@ import javax.inject.Inject
  *
  * 三道闸门，缺一不可：
  * 1. 开关关着 / 从没登录过 → 什么也不做（`Skipped`）
- * 2. 会话失效 → 不写库，发一条"该重新登录了"（`SessionExpired`）
+ * 2. 会话失效 → 不写库，发一条"该重新登录了"（`NeedsLogin`）
  *    —— 学校登录带验证码，App 不可能替用户静默登录，这是这条链路唯一需要人的地方
  * 3. 教务这次返回空课表 → 不写库（`Empty`）
  *    —— 宁可这周不更新，也不能因为解析抽风或选错学期把整张课表清空
  *
  * 写库走 [ImportMode.SYNC]：以教务为准，调课后教务已不存在的时段会被删掉，
- * 但用户手建的课、CSV/ICS 导入的课一根汗毛都不动（见 [SessionMergePlan]）。
+ * 但用户手建的课、CSV/ICS 导入的课、以及手改过的教室一根汗毛都不动（见 [SessionMergePlan]）。
  */
 class AutoSyncUseCase @Inject constructor(
     private val accountStore: SztuAccountStore,
@@ -35,8 +35,14 @@ class AutoSyncUseCase @Inject constructor(
         /** 没登录过 / 开关关着，本来就没什么可做的。 */
         object Skipped : Result
 
-        /** 会话过期，需要用户自己去学校页面登录一次。 */
-        object SessionExpired : Result
+        /**
+         * 需要人登录一次。
+         *
+         * 以前这里只有 SessionExpired，手动点「检查更新」时如果压根没登录过，
+         * 走的是 Skipped —— 界面上什么都不发生，用户只能得出"检查更新失败"的结论。
+         * 现在把两种情况都显式说出来，并带上原因。
+         */
+        data class NeedsLogin(val message: String) : Result
 
         /** 拿到了课表但是空的，这次不写。 */
         object Empty : Result
@@ -49,18 +55,41 @@ class AutoSyncUseCase @Inject constructor(
         data class Failed(val message: String) : Result
     }
 
-    suspend operator fun invoke(): Result {
-        val enabled = settingsRepository.settings.first().autoSyncEnabled
-        if (!enabled) return Result.Skipped
+    /**
+     * @param manual 是不是用户自己点的「立即检查更新」。
+     *   手动触发时不看「每周日自动同步」那个开关 —— 他点都点了，意思就是要拉。
+     *   自动触发（闹钟 / 启动补跑）仍然受开关约束，否则用户关不掉。
+     */
+    suspend operator fun invoke(manual: Boolean = false): Result {
+        if (!manual) {
+            val enabled = settingsRepository.settings.first().autoSyncEnabled
+            if (!enabled) return Result.Skipped
+        }
 
         val username = accountStore.currentUsername()
-        if (username.isBlank()) return Result.Skipped
+        if (username.isBlank()) {
+            return if (manual) {
+                Result.NeedsLogin("还没登录过学校教务系统，登录一次就能开始同步。")
+            } else {
+                Result.Skipped
+            }
+        }
 
         val client = sync.restoreClient(OwnerKey.SELF)
-        if (!client.hasValidSession()) return Result.SessionExpired
+        if (!client.hasValidSession()) {
+            return Result.NeedsLogin("学校登录已过期，重新登录一次就好，之后继续自动更新。")
+        }
 
         val snapshot = runCatching { sync.snapshot(client, null, OwnerKey.SELF) }
-            .getOrElse { return Result.Failed(it.message ?: "读取课表失败") }
+            .getOrElse { failure ->
+                val message = failure.message.orEmpty()
+                // 抓课表时才发现会话失效，也算"要登录"，别让人以为是网络坏了
+                return if (message.contains("登录") || message.contains("课表表格")) {
+                    Result.NeedsLogin("学校登录已失效，重新登录一次就好。")
+                } else {
+                    Result.Failed(message.ifBlank { "读取课表失败，检查一下网络再试。" })
+                }
+            }
 
         if (snapshot.timetable.entries.isEmpty()) return Result.Empty
 

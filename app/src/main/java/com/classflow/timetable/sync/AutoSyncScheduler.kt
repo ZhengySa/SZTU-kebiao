@@ -114,8 +114,10 @@ class AutoSyncBootstrap @Inject constructor(
         }
     }
 
-    /** 给「现在就想更新」用：不判断是否到期，直接排。 */
-    fun syncNow(context: Context) {
-        AutoSyncWorker.enqueue(context.applicationContext, replace = true)
-    }
+    /*
+     * 这里以前还有一个 syncNow()：直接往 WorkManager 丢一个任务。
+     * 1.0.9 删掉了 —— 设置页的「立即检查更新」改成在页面里直接跑，
+     * 结果能立刻写回界面。留两条"手动同步"的路，只会让人再遇到一次
+     * "点了没反应"的静默失败。
+     */
 }

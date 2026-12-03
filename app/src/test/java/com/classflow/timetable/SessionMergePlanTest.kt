@@ -126,6 +126,7 @@ class SessionMergePlanTest {
         end: Int,
         weeks: IntRange = 1..16,
         location: String? = null,
+        manual: Boolean = false,
     ) = SessionMergePlan.Existing(
         id = id,
         dayOfWeek = day,
@@ -133,6 +134,7 @@ class SessionMergePlanTest {
         endSlot = end,
         location = location,
         weekMask = com.classflow.timetable.domain.model.WeekMask.fromWeeks(weeks.toSet()).bits,
+        manualLocation = manual,
     )
 
     @Test
@@ -197,7 +199,10 @@ class SessionMergePlanTest {
     fun `以教务为准也不会覆盖用户手填的教室`() {
         val plan = SessionMergePlan.plan(
             existing = listOf(
-                existingWithWeeks(id = 1, day = 3, start = 3, end = 4, location = "临时换到 D-1-101"),
+                existingWithWeeks(
+                    id = 1, day = 3, start = 3, end = 4,
+                    location = "临时换到 D-1-101", manual = true,
+                ),
             ),
             incoming = listOf(incoming(day = 3, start = 3, end = 4, location = "C-5-215")),
             pruneStale = true,
@@ -205,5 +210,93 @@ class SessionMergePlanTest {
         )
 
         assertTrue("用户改过的地点是他的备注，教务的教室不许盖掉", plan.patches.isEmpty())
+    }
+
+    // ---------- 同一时间多段（1.0.9 的回归）----------
+
+    /*
+     * 「人工智能算法导论」：周二 3-5 节有两段
+     *   · 1-9 周      C-5-222      龚子丹
+     *   · 11,13,15 周 C-5-360机房   杨旭
+     * 两段的 (星期, 起止节) 完全相同。老实现按这个 key 唯一匹配，
+     * 于是第一条把第二条的周次改成了 1-9、教室却还是机房，
+     * 11/13/15 周直接没课 —— 用户看到的就是「这门课时间错乱」。
+     */
+
+    private fun multiSessionIncoming() = listOf(
+        com.classflow.timetable.domain.imports.ImportedSession(
+            dayOfWeek = 2,
+            startSlot = 3,
+            endSlot = 5,
+            weeks = (1..9).toSet(),
+            location = "C-5-222",
+        ),
+        com.classflow.timetable.domain.imports.ImportedSession(
+            dayOfWeek = 2,
+            startSlot = 3,
+            endSlot = 5,
+            weeks = setOf(11, 13, 15),
+            location = "C-5-360机房",
+        ),
+    )
+
+    @Test
+    fun `同一时间的两段课 已正确时不产生任何改动`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(
+                existingWithWeeks(id = 1, day = 2, start = 3, end = 5, weeks = 1..9, location = "C-5-222"),
+            ) + listOf(
+                SessionMergePlan.Existing(
+                    id = 2,
+                    dayOfWeek = 2,
+                    startSlot = 3,
+                    endSlot = 5,
+                    location = "C-5-360机房",
+                    weekMask = com.classflow.timetable.domain.model.WeekMask
+                        .fromWeeks(setOf(11, 13, 15)).bits,
+                ),
+            ),
+            incoming = multiSessionIncoming(),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertTrue("两段本来就对，不该再改：$plan", plan.isEmpty)
+    }
+
+    @Test
+    fun `同一时间的两段课 被写乱之后能自己纠回来`() {
+        // 老版本写坏之后的样子：两段都成了 1-9 周，教室一个机房一个 222
+        val plan = SessionMergePlan.plan(
+            existing = listOf(
+                existingWithWeeks(id = 1, day = 2, start = 3, end = 5, weeks = 1..9, location = "C-5-360机房"),
+                existingWithWeeks(id = 2, day = 2, start = 3, end = 5, weeks = 1..9, location = "C-5-222"),
+            ),
+            incoming = multiSessionIncoming(),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertEquals("不该删掉任何一段", emptyList<Long>(), plan.stales)
+        assertEquals("也不该多插一段", 0, plan.inserts.size)
+
+        val byId = plan.patches.associateBy { it.sessionId }
+        assertEquals("1-9 周那段的教室要纠正成 222", "C-5-222", byId[1L]?.location)
+        assertEquals("另一段的周次要纠正成 11,13,15", setOf(11, 13, 15), byId[2L]?.weeks)
+        assertEquals("另一段的教室要纠正成机房", "C-5-360机房", byId[2L]?.location)
+    }
+
+    @Test
+    fun `教务改了教室 以教务为准`() {
+        val plan = SessionMergePlan.plan(
+            existing = listOf(
+                existingWithWeeks(id = 1, day = 3, start = 3, end = 4, location = "C-5-101"),
+            ),
+            incoming = listOf(incoming(day = 3, start = 3, end = 4, location = "C-5-215")),
+            pruneStale = true,
+            syncWeeks = true,
+        )
+
+        assertEquals(listOf(SessionMergePlan.Patch(1, "C-5-215")), plan.patches)
     }
 }

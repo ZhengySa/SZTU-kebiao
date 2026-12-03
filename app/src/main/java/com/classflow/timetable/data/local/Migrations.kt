@@ -59,3 +59,21 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
         )
     }
 }
+
+/**
+ * 4 → 5：给时段加 location_manual。
+ *
+ * 为什么需要这一位：以前「教务写的教室」和「用户手填的教室」都放在 location_override，
+ * 分不出来。于是自动同步只有两个坏选择 —— 要么盖掉用户写的备注，要么教务把教室改了却跟不过来。
+ * 现在多一位标记：用户手填的一律不动，其余以教务为准。
+ *
+ * 老数据一律当 0（= 教务给的）：它们是同步来的居多；万一真有几个用户手填过，
+ * 下次手动导入（MERGE 模式不覆盖已有地点）仍然保得住，只有自动同步会以教务为准。
+ */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "ALTER TABLE course_session ADD COLUMN location_manual INTEGER NOT NULL DEFAULT 0",
+        )
+    }
+}

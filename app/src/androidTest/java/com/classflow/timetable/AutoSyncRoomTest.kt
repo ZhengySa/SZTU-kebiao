@@ -293,4 +293,110 @@ class AutoSyncRoomTest {
         assertTrue("没有删任何东西", outcome.removedSessions == 0)
         assertEquals("退掉的课还在，用户自己决定删", 1, coursesOf(courseId).size)
     }
+
+    @Test
+    fun 同一时间的多段课_自动同步后各归各位() = runBlocking {
+        // 这一条是 1.0.9 的正题：人工智能算法导论 周二 3-5 节有两段，
+        // 一段 1-9 周在 C-5-222，一段 11/13/15 周在 C-5-360机房。
+        // 老版本按「星期+节次」唯一匹配，会把后一段的周次改成 1-9、教室还留着机房的，
+        // 于是 11/13/15 周直接没课、1-9 周又跑错教室。
+        val source = providerSource()
+        val courseId = db.courseDao().insert(
+            CourseEntity(
+                semesterId = semesterId,
+                name = "人工智能算法导论",
+                colorArgb = 0xFF3A5BF0,
+                ownerKey = OwnerKey.SELF,
+                importSourceId = source,
+            ),
+        )
+        // 老版本写坏之后的样子：两段都成了 1-9 周
+        db.courseSessionDao().insertAll(
+            listOf(
+                CourseSessionEntity(
+                    courseId = courseId, dayOfWeek = 2, startSlot = 3, endSlot = 5,
+                    weekRule = "CUSTOM",
+                    weekMask = WeekMask.fromWeeks((1..9).toSet()).bits,
+                    locationOverride = "C-5-360机房",
+                ),
+                CourseSessionEntity(
+                    courseId = courseId, dayOfWeek = 2, startSlot = 3, endSlot = 5,
+                    weekRule = "CUSTOM",
+                    weekMask = WeekMask.fromWeeks((1..9).toSet()).bits,
+                    locationOverride = "C-5-222",
+                ),
+            ),
+        )
+
+        repo.importCourses(
+            semesterId = semesterId,
+            courses = listOf(
+                ImportedCourse(
+                    name = "人工智能算法导论",
+                    sessions = listOf(
+                        ImportedSession(2, 3, 5, (1..9).toSet(), "C-5-222"),
+                        ImportedSession(2, 3, 5, setOf(11, 13, 15), "C-5-360机房"),
+                    ),
+                ),
+            ),
+            mode = ImportMode.SYNC,
+            sourceType = ImportSourceType.PROVIDER,
+            sourceName = "教务系统",
+            ownerKey = OwnerKey.SELF,
+        )
+
+        val sessions = coursesOf(courseId).sortedBy { it.weekMask.bits }
+        assertEquals("还是两段，不多不少", 2, sessions.size)
+
+        val first = sessions.first { 11 in it.weekMask && 13 in it.weekMask }
+        assertEquals("11/13/15 周那段该在机房", "C-5-360机房", first.locationOverride)
+
+        val second = sessions.first { 9 in it.weekMask && 10 !in it.weekMask }
+        assertEquals("1-9 周那段该在 222", "C-5-222", second.locationOverride)
+    }
+
+    @Test
+    fun 用户手改过的教室_自动同步不覆盖() = runBlocking {
+        val source = providerSource()
+        val courseId = db.courseDao().insert(
+            CourseEntity(
+                semesterId = semesterId,
+                name = "数字电路",
+                colorArgb = 0xFF3A5BF0,
+                ownerKey = OwnerKey.SELF,
+                importSourceId = source,
+            ),
+        )
+        db.courseSessionDao().insertAll(
+            listOf(
+                CourseSessionEntity(
+                    courseId = courseId, dayOfWeek = 2, startSlot = 5, endSlot = 6,
+                    weekRule = "ALL",
+                    weekMask = WeekMask.fromWeeks((1..16).toSet()).bits,
+                    locationOverride = "临时换到 D-1-101",
+                    locationManual = true,
+                ),
+            ),
+        )
+
+        repo.importCourses(
+            semesterId = semesterId,
+            courses = listOf(
+                ImportedCourse(
+                    name = "数字电路",
+                    sessions = listOf(session(2, 5, 6, "C-5-215")),
+                ),
+            ),
+            mode = ImportMode.SYNC,
+            sourceType = ImportSourceType.PROVIDER,
+            sourceName = "教务系统",
+            ownerKey = OwnerKey.SELF,
+        )
+
+        assertEquals(
+            "用户自己写的教室是他的备注，教务不许盖",
+            "临时换到 D-1-101",
+            coursesOf(courseId).single().locationOverride,
+        )
+    }
 }
