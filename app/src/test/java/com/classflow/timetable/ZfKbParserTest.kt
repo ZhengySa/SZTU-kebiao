@@ -111,4 +111,144 @@ class ZfKbParserTest {
         assertEquals(setOf(2), ZfKbParser.parseWeeks("2"))
         assertEquals(emptySet<Int>(), ZfKbParser.parseWeeks(""))
     }
+
+    // ---------- 1.1.0：结构容错 ----------
+
+    /** 造一张最小的课表页：表头 + 若干数据行（行内容由调用方拼）。 */
+    private fun page(vararg rows: String): String = """
+        <html><body>
+        <table id="timetable">
+          <tr>
+            <th>时间</th><th>星期一</th><th>星期二</th><th>星期三</th>
+            <th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+          </tr>
+          ${rows.joinToString("\n")}
+        </table>
+        </body></html>
+    """.trimIndent()
+
+    private fun slotRow(head: String, vararg cells: String): String =
+        "<tr><th>$head</th>${cells.joinToString("") { "<td>$it</td>" }}</tr>"
+
+    private fun block(name: String, week: String, room: String, extra: String = ""): String =
+        "<div class=\"kbcontent\">$name<br/>$extra$week<br/>【C-5公共教学楼】$room<br/></div>"
+
+    @Test
+    fun `某一行的空单元格被合并后 后面的课不会整体错位一天`() {
+        // 周三、周四合并成一个空 td：这一行只剩 6 个格子。
+        // 老实现按"第几个 td 就是星期几"数，于是周五的课会被当成周四……
+        // 整行往后串一天，看起来就是"时间地点全乱"。
+        val empty = "<div class=\"kbcontent\"> </div>"
+        val html = page(
+            "<tr>" +
+                "<th>第1 2节<br/>(01,02小节)<br/>08:30-09:55</th>" +
+                "<td>${block("周一课", "1-16(周)[01-02节]", "A-101")}</td>" +
+                "<td>${block("周二课", "1-16(周)[01-02节]", "A-102")}</td>" +
+                "<td colspan=\"2\">$empty</td>" +
+                "<td>${block("周五课", "1-16(周)[01-02节]", "A-105")}</td>" +
+                "<td>$empty</td>" +
+                "<td>$empty</td>" +
+                "</tr>",
+        )
+
+        val timetable = ZfKbParser.parse(html)
+        val friday = timetable.entries.firstOrNull { it.name == "周五课" }
+        checkNotNull(friday) { "周五的课没解析出来：${timetable.entries.map { it.name }}" }
+        assertEquals("合并单元格之后仍然要落在周五", 5, friday.dayOfWeek)
+        assertEquals(1, timetable.entries.first { it.name == "周一课" }.dayOfWeek)
+        assertEquals(2, timetable.entries.first { it.name == "周二课" }.dayOfWeek)
+    }
+
+    @Test
+    fun `只渲染简化块 kbcontent1 的页面 也能把课读出来`() {
+        val html = page(
+            slotRow(
+                "第1 2节<br/>(01,02小节)<br/>08:30-09:55",
+                "<div class=\"kbcontent1\">高等数学<br/>(电子1班)<br/>1-16(周)<br/>C-5-101<br/></div>",
+                "<div class=\"kbcontent1\"> </div>",
+                "<div class=\"kbcontent1\"> </div>",
+                "<div class=\"kbcontent1\"> </div>",
+                "<div class=\"kbcontent1\"> </div>",
+                "<div class=\"kbcontent1\"> </div>",
+                "<div class=\"kbcontent1\"> </div>",
+            ),
+        )
+
+        val timetable = ZfKbParser.parse(html)
+        val course = timetable.entries.firstOrNull { it.name == "高等数学" }
+        checkNotNull(course) { "简化块里的课被丢了" }
+        assertEquals(1, course.dayOfWeek)
+        assertEquals("C-5-101", course.room)
+        assertEquals((1..16).toSet(), course.weeks)
+    }
+
+    @Test
+    fun `无课表课程会被单独列出来 而不是当成漏课`() {
+        // 教务把「选了但没排时间」的课放在另一张表里（工程实践、实习、网课）
+        val html = """
+            <html><body>
+            <table id="timetable"><tr><th>时间</th><th>星期一</th></tr></table>
+            <table id="dataTables">
+              <tr><th colspan="9">无课表课程</th></tr>
+              <tr>
+                <th>序号</th><th>上课班级</th><th>课程编号</th><th>课程名称</th>
+                <th>授课教师</th><th>排课人数</th><th>选课人数</th><th>课程性质</th><th>课程属性</th>
+              </tr>
+              <tr>
+                <th>1</th><td>25级电子2班</td><td>SG02030</td><td>工程项目实践1</td>
+                <td>郑斯凯</td><td>170</td><td>158</td><td>实践课程</td><td>必修</td>
+              </tr>
+            </table>
+            </body></html>
+        """.trimIndent()
+
+        val timetable = ZfKbParser.parse(html)
+        val course = timetable.noScheduleCourses.singleOrNull()
+        checkNotNull(course) { "无课表课程没读到" }
+        assertEquals("工程项目实践1", course.name)
+        assertEquals("郑斯凯", course.teacher)
+        assertEquals("实践课程", course.category)
+    }
+
+    @Test
+    fun `周次写成 1-16周 不带括号也能解析`() {
+        val html = page(
+            slotRow(
+                "第3 4节<br/>(03,04小节)<br/>10:15-11:40",
+                block("大学物理", "1-16周[03-05节]", "B-201"),
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+            ),
+        )
+
+        val course = ZfKbParser.parse(html).entries.firstOrNull()
+        checkNotNull(course) { "不带括号的周次导致整块被丢" }
+        assertEquals((1..16).toSet(), course.weeks)
+        assertEquals(3, course.startSlot)
+        assertEquals(5, course.endSlot)
+    }
+
+    @Test
+    fun `单周课 周次只留奇数周`() {
+        val html = page(
+            slotRow(
+                "第1 2节<br/>(01,02小节)<br/>08:30-09:55",
+                block("体育", "1-16周(单)", "操场"),
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+                "<div class=\"kbcontent\"> </div>",
+            ),
+        )
+
+        val course = ZfKbParser.parse(html).entries.firstOrNull()
+        checkNotNull(course)
+        assertEquals((1..15 step 2).toSet(), course.weeks)
+    }
 }

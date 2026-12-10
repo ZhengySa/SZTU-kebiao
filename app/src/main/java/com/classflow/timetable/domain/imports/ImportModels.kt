@@ -25,6 +25,14 @@ data class ImportedCourse(
     val location: String? = null,
     val note: String? = null,
     val sessions: List<ImportedSession> = emptyList(),
+    /**
+     * 教务里有没有给这门课排固定时间。
+     *
+     * false = 选了课但课表上没有（工程实践、实习、网课这类）。
+     * 这类课以前在导入时被直接丢掉，用户翻遍课表找不到，只能认为"App 漏课了"。
+     * 它们进不了格子，但应该出现在课程列表里。
+     */
+    val scheduled: Boolean = true,
 )
 
 /** 与现有课表的冲突提示（不阻塞导入，只提示）。 */

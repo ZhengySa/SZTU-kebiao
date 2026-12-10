@@ -129,7 +129,7 @@ class SztuAuthClient(
             val resp = http.get(url)
             if (hasTimetable(resp.body)) return@withContext resp.body
 
-            if (isAuthPage(resp.finalUrl, resp.body)) throw SessionExpiredException()
+            if (isLoginPage(resp.finalUrl, resp.body)) throw SessionExpiredException()
             throw IllegalStateException(
                 "教务系统没返回课表页（可能是这个学期还没排课，或服务临时异常）。",
             )
@@ -150,7 +150,7 @@ class SztuAuthClient(
 
         val resp = http.get(url)
         if (ZfGradeParser.hasGradeTable(resp.body)) return@withContext resp.body
-        if (isAuthPage(resp.finalUrl, resp.body) || ZfGradeParser.isLoginPage(resp.body)) {
+        if (isLoginPage(resp.finalUrl, resp.body) || ZfGradeParser.isLoginPage(resp.body)) {
             throw SessionExpiredException()
         }
 
@@ -166,7 +166,7 @@ class SztuAuthClient(
             referer = SztuConfig.GRADES,
         )
         if (ZfGradeParser.hasGradeTable(posted.body)) return@withContext posted.body
-        if (isAuthPage(posted.finalUrl, posted.body) || ZfGradeParser.isLoginPage(posted.body)) {
+        if (isLoginPage(posted.finalUrl, posted.body) || ZfGradeParser.isLoginPage(posted.body)) {
             throw SessionExpiredException()
         }
 
@@ -244,7 +244,7 @@ class SztuAuthClient(
     }
 
     private fun ensureAlive(response: MiniHttp.Response) {
-        if (isAuthPage(response.finalUrl, response.body) || ZfGradeParser.isLoginPage(response.body)) {
+        if (isLoginPage(response.finalUrl, response.body) || ZfGradeParser.isLoginPage(response.body)) {
             throw SessionExpiredException()
         }
     }
@@ -262,11 +262,86 @@ class SztuAuthClient(
     suspend fun fetchCalendarHtml(): String? = withContext(Dispatchers.IO) {
         runCatching {
             val resp = http.get(SztuConfig.CALENDAR)
-            if (isAuthPage(resp.finalUrl, resp.body)) null else resp.body
+            if (isLoginPage(resp.finalUrl, resp.body)) null else resp.body
         }.getOrNull()
     }
 
     private fun hasTimetable(body: String): Boolean = body.contains("id=\"timetable\"")
+
+    /**
+     * 正方**自己的**登录页。
+     *
+     * 这一点很关键：jsxsd 的 JSESSIONID 过期后，教务系统不会 302 到统一认证，
+     * 而是直接甩一个 `/jsxsd/xk/LoginToXk` 的登录页回来（HTTP 200）。
+     * 以前只认统一认证域名，于是过期时被当成"页面结构变了"，
+     * 用户看到的是一句莫名其妙的错误，而不是"请重新登录"。
+     */
+    private fun isZfLoginPage(body: String): Boolean =
+        body.contains("id=\"loginForm\"") && body.contains("用户登录")
+
+    private fun isLoginPage(finalUrl: String, body: String): Boolean =
+        isAuthPage(finalUrl, body) || isZfLoginPage(body)
+
+    /**
+     * 保活探针：打一个最小页面，只回答"这个会话现在还活着吗"。
+     *
+     * 用 `xsMain.htmlx` 而不是课表页：会话有效时它是个很小的框架页，
+     * 过期时同样会掉到正方登录页 —— 既能判断状态，又不用拖一整张课表回来。
+     */
+    suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = http.get(SztuConfig.JWXT_MAIN)
+            !isLoginPage(resp.finalUrl, resp.body)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 静默续期：不填账号密码，先看统一认证那边的会话还在不在。
+     *
+     * 教务的 JSESSIONID 活得短（几十分钟不操作就掉），但统一认证的会话通常久得多。
+     * 过期后走一遍入口，如果 SSO 还有效，认证中心会自己把票据发回教务，
+     * 相当于一次"不用密码的重新登录"。这一步成功，用户就完全感觉不到掉线。
+     *
+     * 失败就老实返回 false，交给上层引导登录 —— 不去猜、不去绕验证码。
+     */
+    suspend fun trySilentRecovery(): Boolean = withContext(Dispatchers.IO) {
+        val entry = runCatching {
+            http.get(SztuConfig.JWXT_ENTRY, maxRedirects = 16)
+        }.getOrNull() ?: return@withContext false
+
+        if (!isLoginPage(entry.finalUrl, entry.body)) {
+            return@withContext runCatching {
+                hasTimetable(http.get(SztuConfig.TIMETABLE).body)
+            }.getOrDefault(false)
+        }
+
+        // 落在认证中心、且页面里有个可以自动提交的表单：替浏览器把这一步做掉
+        if (!entry.finalUrl.contains(SztuConfig.AUTH_HOST)) return@withContext false
+        val form = autoSubmitForm(entry.finalUrl, entry.body) ?: return@withContext false
+        val submitted = runCatching {
+            http.postForm(form.action, form.fields, referer = entry.finalUrl, maxRedirects = 16)
+        }.getOrNull() ?: return@withContext false
+        if (isLoginPage(submitted.finalUrl, submitted.body)) return@withContext false
+
+        runCatching { hasTimetable(http.get(SztuConfig.TIMETABLE).body) }.getOrDefault(false)
+    }
+
+    /** 认证链中间那种"请稍候，正在跳转"的页面：把它的表单原样重放一次。 */
+    private data class AutoForm(val action: String, val fields: Map<String, String>)
+
+    private fun autoSubmitForm(baseUrl: String, body: String): AutoForm? {
+        val form = runCatching { org.jsoup.Jsoup.parse(body, baseUrl) }.getOrNull()
+            ?.selectFirst("form[action]")
+            ?: return null
+        val action = form.absUrl("action").ifBlank { return null }
+        val host = runCatching { java.net.URL(action).host.lowercase() }.getOrNull() ?: return null
+        if (!SztuConfig.ALLOWED_HOSTS.contains(host)) return null
+        val fields = form.select("input[name]").associate {
+            it.attr("name") to it.attr("value")
+        }
+        if (fields.isEmpty()) return null
+        return AutoForm(action, fields)
+    }
 
     /** 是不是被踢回统一身份认证了（= 会话失效）。 */
     private fun isAuthPage(finalUrl: String, body: String): Boolean =

@@ -53,16 +53,79 @@ class SztuSyncUseCase @Inject constructor(
     suspend fun savedSemester(ownerKey: String = OwnerKey.SELF): String =
         if (ownerKey == OwnerKey.PARTNER) accountStore.savedPartnerSemester() else accountStore.savedSemester()
 
+    /**
+     * 拿一个「确认能用」的客户端。
+     *
+     * 顺序是：本地会话 → 直接抓一次 → 不行就试静默续期（统一认证那边的会话常常还在）。
+     * 续不上才返回 null，让上层引导登录。
+     *
+     * 这个顺序的意义：教务的 JSESSIONID 掉得快，统一认证的会话掉得慢。
+     * 只要后者还在，用户就不该被要求重新输密码。
+     */
+    suspend fun restoreReady(ownerKey: String = OwnerKey.SELF): SztuAuthClient? {
+        val saved = if (ownerKey == OwnerKey.PARTNER) {
+            accountStore.savedPartnerCookies()
+        } else {
+            accountStore.savedCookies()
+        }
+        if (saved.isBlank()) return null
+
+        val client = restoreClient(ownerKey)
+        if (client.hasValidSession()) return client
+        if (client.trySilentRecovery()) {
+            rememberCookies(client, ownerKey)
+            return client
+        }
+        return null
+    }
+
+    /** 把客户端手里的 Cookie 写回本地（教务每次请求都可能换会话）。 */
+    suspend fun rememberCookies(client: SztuAuthClient, ownerKey: String = OwnerKey.SELF) {
+        val cookies = client.exportCookies()
+        if (cookies.isBlank()) return
+        if (ownerKey == OwnerKey.PARTNER) {
+            accountStore.refreshPartnerCookies(cookies)
+        } else {
+            accountStore.refreshCookies(cookies)
+        }
+    }
+
     suspend fun snapshot(
         client: SztuAuthClient,
         semesterKey: String?,
         ownerKey: String = OwnerKey.SELF,
     ): SztuSnapshot {
-        val key = semesterKey?.takeIf { it.isNotBlank() } ?: savedSemester(ownerKey).takeIf { it.isNotBlank() }
-        val html = client.fetchTimetableHtml(key)
-        val timetable = ZfKbParser.parse(html)
+        val explicit = semesterKey?.takeIf { it.isNotBlank() }
+        val stored = savedSemester(ownerKey).takeIf { it.isNotBlank() }
 
-        val effectiveKey = key ?: timetable.currentSemester.orEmpty()
+        /*
+         * 学期默认不传：让教务系统按它自己的"当前学期"给。
+         *
+         * 以前这里优先用本地记着的 semester —— 新学期开学后，本地还写着上学期，
+         * 于是每周自动同步都去拉一张已经结束的旧课表：新课表上的课全"消失"了，
+         * 用户看到的就是「漏了很多课」。学期是教务说了算的东西，不该由本地缓存决定。
+         */
+        var html = client.fetchTimetableHtml(explicit)
+        var timetable = ZfKbParser.parse(html)
+
+        // 默认页是空的、而本地记着另一个学期：可能新课表还没排好，退回上次那个学期
+        if (explicit == null && timetable.entries.isEmpty() && stored != null &&
+            stored != timetable.currentSemester
+        ) {
+            val fallback = runCatching { client.fetchTimetableHtml(stored) }.getOrNull()
+            if (fallback != null) {
+                val parsed = ZfKbParser.parse(fallback)
+                if (parsed.entries.isNotEmpty() || parsed.noScheduleCourses.isNotEmpty()) {
+                    html = fallback
+                    timetable = parsed
+                }
+            }
+        }
+
+        val effectiveKey = explicit
+            ?: timetable.currentSemester?.takeIf { it.isNotBlank() }
+            ?: stored
+            ?: ""
         val calendar = client.fetchCalendarHtml()?.let { html2 ->
             ZfCalendarParser.parse(html2, ZfCalendarParser.academicYearOf(effectiveKey))
         }
@@ -80,6 +143,10 @@ class SztuSyncUseCase @Inject constructor(
         val warnings = buildList {
             if (courses.isEmpty()) {
                 add("课表是空的：可能这个学期还没排课，或者选错了学期。")
+            }
+            val noSchedule = courses.count { !it.scheduled }
+            if (noSchedule > 0) {
+                add("有 $noSchedule 门课教务没排上课时间（实践/实习/网课），已放进课程列表但不会出现在课表格子里。")
             }
             if (snapshot.calendar?.startDate == null) {
                 add("没读到教学周历，开学日期沿用你原来的设置。")
@@ -110,7 +177,7 @@ class SztuSyncUseCase @Inject constructor(
     }
 
     private fun toImportedCourses(timetable: ZfKbParser.ZfTimetable): List<ImportedCourse> =
-        SztuCourseAggregator.aggregate(timetable.entries)
+        SztuCourseAggregator.aggregate(timetable.entries, timetable.noScheduleCourses)
 
     /** `2026-2027-1` → `2026-2027 学年 第 1 学期` */
     private fun semesterTitle(key: String): String {
@@ -144,7 +211,9 @@ class ApplySztuImportUseCase @Inject constructor(
     }
 
     private suspend fun applySharedSettings(snapshot: SztuSnapshot) {
-        if (snapshot.timetable.slots.isNotEmpty()) {
+        // 节次表只在"看起来像一整天的节次"时才覆盖：
+        // 解析残了（只认出三四行）就沿用原来的，宁可时间旧一点，也别把课表挪乱
+        if (snapshot.timetable.slots.size >= 8) {
             repository.replaceTimeSlots(
                 snapshot.timetable.slots.map {
                     TimeSlot(

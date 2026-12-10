@@ -1,6 +1,7 @@
 package com.classflow.timetable.domain.usecase
 
 import com.classflow.timetable.data.local.SztuAccountStore
+import com.classflow.timetable.data.remote.sztu.SessionExpiredException
 import com.classflow.timetable.data.remote.sztu.SztuAuthClient
 import com.classflow.timetable.data.remote.sztu.ZfExamParser
 import com.classflow.timetable.domain.model.ExamEntry
@@ -32,7 +33,13 @@ class SztuExamUseCase @Inject constructor(
         if (cookies.isBlank()) throw NotLoggedInException()
 
         val client = SztuAuthClient().apply { importCookies(cookies) }
-        val page = client.fetchExams(semesterKey)
+        // 会话过期先试一次静默续期：统一认证那边常常还活着，用户就不用重新输密码
+        val page = try {
+            client.fetchExams(semesterKey)
+        } catch (e: SessionExpiredException) {
+            if (!client.trySilentRecovery()) throw e
+            client.fetchExams(semesterKey)
+        }
 
         // 教务顺手刷新过会话就存回去，下次不用重新登录
         runCatching { accountStore.refreshCookies(client.exportCookies()) }

@@ -20,4 +20,7 @@ interface SettingsRepository {
 
     /** 每周日自动同步课表的开关。 */
     suspend fun setAutoSyncEnabled(enabled: Boolean)
+
+    /** 后台保活的开关：定期续一下教务会话，避免每次都要重新登录。 */
+    suspend fun setKeepAliveEnabled(enabled: Boolean)
 }

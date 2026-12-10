@@ -23,6 +23,7 @@ import com.classflow.timetable.ui.navigation.ClassFlowNavHost
 import com.classflow.timetable.ui.theme.ClassFlowTheme
 import com.classflow.timetable.widget.WidgetRefreshScheduler
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -35,6 +36,10 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var roomRepair: RoomRepairUseCase
+
+    /** 教务会话保活：打开一次 App 就顺手续一次，用户不用为"过一会儿又要登录"付代价。 */
+    @Inject
+    lateinit var keepAlive: com.classflow.timetable.domain.usecase.SztuKeepAlive
 
     /** 一个进程只尝试一次，别每次回到前台都去敲教务。 */
     private val repairAttempted = AtomicBoolean(false)
@@ -78,6 +83,20 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             WidgetRefreshScheduler.ensureScheduled(this@MainActivity)
             WidgetRefreshScheduler.refreshNow(this@MainActivity)
+
+            /*
+             * 保持登录。
+             *
+             * 用户最常见的场景是：早上打开看一眼课表，中午查个成绩，晚上看考试安排 ——
+             * 中间隔几个小时，教务的会话早就过期了，于是一天要输三次密码。
+             * 这里每次回到前台顺手探一下（10 分钟内探过就跳过），
+             * 会话就是热的，不需要重新登录。
+             */
+            val enabled = settingsRepository.settings.first().keepAliveEnabled
+            com.classflow.timetable.sync.SessionKeepAliveScheduler.sync(this@MainActivity, enabled)
+            if (enabled) {
+                runCatching { keepAlive.run(minIntervalMillis = 10 * 60 * 1000L) }
+            }
         }
         repairMissingRooms()
     }

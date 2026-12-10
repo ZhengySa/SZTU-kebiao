@@ -399,4 +399,82 @@ class AutoSyncRoomTest {
             coursesOf(courseId).single().locationOverride,
         )
     }
+
+    @Test
+    fun 同一时间重复的幽灵时段_自动同步后只留教务那一条() = runBlocking {
+        // 老版本按「星期+节次」唯一匹配，把同时间的另一段周次改坏，
+        // 反复同步几次之后库里会留下两条 (周二 3-5, 1-9 周) 只差教室的记录。
+        // 现在 SYNC 是整段重写：教务说只有一条，库里就只能有一条。
+        val source = providerSource()
+        val courseId = db.courseDao().insert(
+            CourseEntity(
+                semesterId = semesterId,
+                name = "人工智能算法导论",
+                colorArgb = 0xFF3A5BF0,
+                ownerKey = OwnerKey.SELF,
+                importSourceId = source,
+            ),
+        )
+        db.courseSessionDao().insertAll(
+            listOf(
+                CourseSessionEntity(
+                    courseId = courseId, dayOfWeek = 2, startSlot = 3, endSlot = 5,
+                    weekRule = "CUSTOM",
+                    weekMask = WeekMask.fromWeeks((1..9).toSet()).bits,
+                    locationOverride = "C-5-222",
+                ),
+                CourseSessionEntity(
+                    courseId = courseId, dayOfWeek = 2, startSlot = 3, endSlot = 5,
+                    weekRule = "CUSTOM",
+                    weekMask = WeekMask.fromWeeks((1..9).toSet()).bits,
+                    locationOverride = "C-5-360机房",
+                ),
+            ),
+        )
+
+        repo.importCourses(
+            semesterId = semesterId,
+            courses = listOf(
+                ImportedCourse(
+                    name = "人工智能算法导论",
+                    sessions = listOf(ImportedSession(2, 3, 5, (1..9).toSet(), "C-5-222")),
+                ),
+            ),
+            mode = ImportMode.SYNC,
+            sourceType = ImportSourceType.PROVIDER,
+            sourceName = "教务系统",
+            ownerKey = OwnerKey.SELF,
+        )
+
+        val sessions = coursesOf(courseId)
+        assertEquals("幽灵时段要清掉，只留教务那一条", 1, sessions.size)
+        assertEquals("C-5-222", sessions.single().locationOverride)
+    }
+
+    @Test
+    fun 无课表课程_会进课程列表但没有时段() = runBlocking {
+        // 「工程项目实践1」这学期选了、教务没排时间。
+        // 以前导入时被直接跳过，用户翻课表找不到，只能认为 App 漏课。
+        repo.importCourses(
+            semesterId = semesterId,
+            courses = listOf(
+                ImportedCourse(
+                    name = "工程项目实践1",
+                    teacher = "郑斯凯",
+                    note = "无课表课程（实践课程）",
+                    sessions = emptyList(),
+                    scheduled = false,
+                ),
+            ),
+            mode = ImportMode.SYNC,
+            sourceType = ImportSourceType.PROVIDER,
+            sourceName = "教务系统",
+            ownerKey = OwnerKey.SELF,
+        )
+
+        val courses = db.courseDao().getAllInSemester(semesterId, OwnerKey.SELF)
+        assertEquals("课程本身要留下", 1, courses.size)
+        assertEquals("工程项目实践1", courses.single().name)
+        assertEquals("没有固定时间就该是 0 个时段", 0, coursesOf(courses.single().id).size)
+    }
 }

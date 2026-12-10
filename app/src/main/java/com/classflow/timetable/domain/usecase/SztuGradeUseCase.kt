@@ -1,6 +1,7 @@
 package com.classflow.timetable.domain.usecase
 
 import com.classflow.timetable.data.local.SztuAccountStore
+import com.classflow.timetable.data.remote.sztu.SessionExpiredException
 import com.classflow.timetable.data.remote.sztu.SztuAuthClient
 import com.classflow.timetable.data.remote.sztu.ZfGradeParser
 import javax.inject.Inject
@@ -28,7 +29,16 @@ class SztuGradeUseCase @Inject constructor(
     /** 抓一个学期；[key] 为 null 表示让教务系统自己决定（通常是默认学期/全部）。 */
     suspend fun load(key: String?, cookies: String): ZfGradeParser.Result {
         val client = SztuAuthClient().apply { importCookies(cookies) }
-        val html = client.fetchGradesHtml(key)
+        // 同一份 Cookie 灌进不同客户端并发查多个学期；这里只管"掉线了先续一次"
+        val html = try {
+            client.fetchGradesHtml(key)
+        } catch (e: SessionExpiredException) {
+            if (!client.trySilentRecovery()) throw e
+            // 续上了新会话：立刻落盘，否则后面几个并发请求又拿旧 Cookie
+            runCatching { accountStore.refreshCookies(client.exportCookies()) }
+            client.fetchGradesHtml(key)
+        }
+        runCatching { accountStore.refreshCookies(client.exportCookies()) }
         return ZfGradeParser.parse(html)
     }
 

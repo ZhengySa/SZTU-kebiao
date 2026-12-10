@@ -213,11 +213,26 @@ class TimetableRepositoryImpl @Inject constructor(
         val outcome = db.withTransaction {
             val now = System.currentTimeMillis()
 
-            val existingByName = if (mode == ImportMode.MERGE || mode == ImportMode.SYNC) {
-                courseDao.getAllInSemester(semesterId, ownerKey).associateBy { it.name }
-            } else {
-                emptyMap()
-            }
+            // 哪些来源是教务：同名课优先挑它；也决定这门课能不能被教务整段重写
+            val providerSourceIds = importSourceDao.getAll()
+                .filter { it.type == ImportSourceType.PROVIDER.name }
+                .map { it.id }
+                .toSet()
+
+            val existingByName: Map<String, CourseEntity> =
+                if (mode == ImportMode.MERGE || mode == ImportMode.SYNC) {
+                    // 同名课程有可能不止一门（历史脏数据 / 用户手建过同名课）。
+                    // 以前 associateBy 只会留下最后一门，其余几门后续永远没人管，
+                    // 表现就是「同一门课在课表里出现两次、时间还不一样」。
+                    courseDao.getAllInSemester(semesterId, ownerKey)
+                        .groupBy { it.name }
+                        .mapValues { (_, list) ->
+                            list.firstOrNull { it.importSourceId in providerSourceIds } ?: list.first()
+                        }
+                } else {
+                    emptyMap()
+                }
+
             if (mode == ImportMode.OVERWRITE) {
                 // 只清同一个归属的：给 TA 导入课表不能把自己的课删了
                 courseDao.deleteBySemester(semesterId, ownerKey)
@@ -245,97 +260,141 @@ class TimetableRepositoryImpl @Inject constructor(
                 sourceType == ImportSourceType.PROVIDER
 
             courses.forEachIndexed { index, imported ->
-                if (imported.sessions.isEmpty()) {
+                val incoming = imported.sessions.distinctBy { session ->
+                    "${session.dayOfWeek}-${session.startSlot}-${session.endSlot}-" +
+                        "${session.weeks.sorted()}-${session.location}"
+                }
+                // 教务给了"这门课存在"但没给时间，且标记为无课表课程：课程照建
+                if (incoming.isEmpty() && imported.scheduled) {
                     skipped++
                     return@forEachIndexed
                 }
 
                 val existing = existingByName[imported.name]
                 if (existing != null) {
-                    // 同名视为同一门课：不新增课程，但要把这次拿到的信息补上去。
-                    //
-                    // 这条以前是「直接跳过」，于是 1.0.2 之前导入的课永远修不好：
-                    // 那些课的教室只存在课程级，时段的 location_override 是空的，
-                    // 用户重新同步多少次都还是「地点待填」，只能自己一个个手输。
-                    // 具体补哪些由 SessionMergePlan 决定（只补空地点、不删不改用户填过的）。
-                    // 这门课本身是不是教务写进来的？
-                    // 只有教务的课才允许被教务删时段 —— 用户手建的、CSV/ICS 导入的课
-                    // 哪怕跟教务某门课同名，也不能因为教务没写就把它清掉。
-                    val courseFromProvider = existing.importSourceId?.let { id ->
-                        importSourceDao.getById(id)?.type == ImportSourceType.PROVIDER.name
-                    } ?: false
-                    val prune = providerSource && courseFromProvider
-
+                    val courseFromProvider = existing.importSourceId in providerSourceIds
+                    /*
+                     * 教务整段重写：时间 / 周次 / 教室全部照抄。
+                     *
+                     * 为什么不再"逐段打补丁"：补丁的规则越复杂，脏数据的组合就越多。
+                     * 老数据里残留的幽灵时段、被写错的周次、两台教室对不上的情况，
+                     * 靠 merge 永远清不干净 —— 用户看到的就是"同步了还是错"。
+                     * 有教务数据在手时，最可靠的答案就是**以它为唯一真相**。
+                     *
+                     * 唯一的例外是用户自己改过的教室：按 (星期, 节次, 周次) 对得上就保留，
+                     * 那是他的备注，不是错误。
+                     */
+                    val replace = providerSource && courseFromProvider && incoming.isNotEmpty()
                     val oldSessions = sessionDao.getByCourse(existing.id)
-                    val plan = SessionMergePlan.plan(
-                        existing = oldSessions.map {
-                            SessionMergePlan.Existing(
-                                id = it.id,
-                                dayOfWeek = it.dayOfWeek,
-                                startSlot = it.startSlot,
-                                endSlot = it.endSlot,
-                                location = it.locationOverride,
-                                weekMask = it.weekMask,
-                                manualLocation = it.locationManual,
-                            )
-                        },
-                        incoming = imported.sessions,
-                        pruneStale = prune,
-                        syncWeeks = prune,
-                    )
                     var touched = false
 
                     if (existing.teacher.isNullOrBlank() && !imported.teacher.isNullOrBlank()) {
                         courseDao.update(existing.copy(teacher = imported.teacher, updatedAt = now))
                         touched = true
                     }
-
-                    // 调课的残留：教务里已经没有这个时间了，删掉。
-                    // 与下面的插入互不冲突（stale 的定义就是"不在 incoming 里"）。
-                    plan.stales.forEach { sessionId ->
-                        sessionDao.deleteById(sessionId)
-                        removedSessions++
+                    if (existing.note.isNullOrBlank() && !imported.note.isNullOrBlank()) {
+                        courseDao.update(existing.copy(note = imported.note, updatedAt = now))
                         touched = true
                     }
 
-                    plan.patches.forEach { patch ->
-                        val session = oldSessions.firstOrNull { it.id == patch.sessionId }
-                            ?: return@forEach
-                        var next = session
-                        if (patch.location != null) {
-                            // 教务补上的教室：从此归属教务，下次它改了还能跟过来
-                            next = next.copy(locationOverride = patch.location, locationManual = false)
-                            repairedSessions++
-                        }
-                        if (patch.weeks != null) {
-                            next = next.copy(
-                                weekMask = WeekMask.fromWeeks(patch.weeks).bits,
-                                weekRule = guessRule(patch.weeks).name,
+                    if (replace) {
+                        val manualRooms = oldSessions
+                            .filter { it.locationManual }
+                            .filterNot { it.locationOverride.isNullOrBlank() }
+                            .associateBy {
+                                sessionKey(it.dayOfWeek, it.startSlot, it.endSlot, it.weekMask)
+                            }
+                        val oldKeys = oldSessions
+                            .map { sessionKey(it.dayOfWeek, it.startSlot, it.endSlot, it.weekMask) }
+                            .toSet()
+                        val newKeys = incoming
+                            .map {
+                                sessionKey(
+                                    it.dayOfWeek, it.startSlot, it.endSlot,
+                                    WeekMask.fromWeeks(it.weeks).bits,
+                                )
+                            }
+                            .toSet()
+                        removedSessions += oldKeys.count { it !in newKeys }
+
+                        sessionDao.deleteByCourse(existing.id)
+                        incoming.forEach { session ->
+                            val mask = WeekMask.fromWeeks(session.weeks).bits
+                            val manual = manualRooms[sessionKey(session.dayOfWeek, session.startSlot, session.endSlot, mask)]
+                            sessionDao.insert(
+                                CourseSessionEntity(
+                                    courseId = existing.id,
+                                    dayOfWeek = session.dayOfWeek,
+                                    startSlot = session.startSlot,
+                                    endSlot = session.endSlot,
+                                    weekRule = guessRule(session.weeks).name,
+                                    weekMask = mask,
+                                    // 用户改过的教室留着；否则就是教务这次给的
+                                    locationOverride = manual?.locationOverride ?: session.location,
+                                    locationManual = manual != null,
+                                    createdAt = now,
+                                    updatedAt = now,
+                                )
                             )
+                            insertedSessions++
                         }
-                        if (next !== session) {
-                            sessionDao.update(next.copy(updatedAt = now))
+                        touched = true
+                    } else if (incoming.isNotEmpty()) {
+                        // MERGE（手动导入 / 补教室）：只补不改不删
+                        val plan = SessionMergePlan.plan(
+                            existing = oldSessions.map {
+                                SessionMergePlan.Existing(
+                                    id = it.id,
+                                    dayOfWeek = it.dayOfWeek,
+                                    startSlot = it.startSlot,
+                                    endSlot = it.endSlot,
+                                    location = it.locationOverride,
+                                    weekMask = it.weekMask,
+                                    manualLocation = it.locationManual,
+                                )
+                            },
+                            incoming = incoming,
+                            pruneStale = false,
+                            syncWeeks = false,
+                        )
+
+                        plan.patches.forEach { patch ->
+                            val session = oldSessions.firstOrNull { it.id == patch.sessionId }
+                                ?: return@forEach
+                            var next = session
+                            if (patch.location != null) {
+                                next = next.copy(locationOverride = patch.location, locationManual = false)
+                                repairedSessions++
+                            }
+                            if (patch.weeks != null) {
+                                next = next.copy(
+                                    weekMask = WeekMask.fromWeeks(patch.weeks).bits,
+                                    weekRule = guessRule(patch.weeks).name,
+                                )
+                            }
+                            if (next !== session) {
+                                sessionDao.update(next.copy(updatedAt = now))
+                                touched = true
+                            }
+                        }
+
+                        plan.inserts.forEach { session ->
+                            sessionDao.insert(
+                                CourseSessionEntity(
+                                    courseId = existing.id,
+                                    dayOfWeek = session.dayOfWeek,
+                                    startSlot = session.startSlot,
+                                    endSlot = session.endSlot,
+                                    weekRule = guessRule(session.weeks).name,
+                                    weekMask = WeekMask.fromWeeks(session.weeks).bits,
+                                    locationOverride = session.location,
+                                    createdAt = now,
+                                    updatedAt = now,
+                                )
+                            )
+                            insertedSessions++
                             touched = true
                         }
-                    }
-
-                    plan.inserts.forEach { session ->
-                        // 教务新排出来的时段，上次导入时还没有
-                        sessionDao.insert(
-                            CourseSessionEntity(
-                                courseId = existing.id,
-                                dayOfWeek = session.dayOfWeek,
-                                startSlot = session.startSlot,
-                                endSlot = session.endSlot,
-                                weekRule = guessRule(session.weeks).name,
-                                weekMask = WeekMask.fromWeeks(session.weeks).bits,
-                                locationOverride = session.location,
-                                createdAt = now,
-                                updatedAt = now,
-                            )
-                        )
-                        insertedSessions++
-                        touched = true
                     }
 
                     // 课程级地点只在这门课所有时段同地点时才有意义。
@@ -356,6 +415,7 @@ class TimetableRepositoryImpl @Inject constructor(
                     return@forEachIndexed
                 }
 
+                // ---------- 新课 ----------
                 val courseId = courseDao.insert(
                     CourseEntity(
                         semesterId = semesterId,
@@ -370,8 +430,11 @@ class TimetableRepositoryImpl @Inject constructor(
                         updatedAt = now,
                     )
                 )
+                insertedCourses++
 
-                val sessions = imported.sessions.map { session ->
+                if (incoming.isEmpty()) return@forEachIndexed
+
+                val sessions = incoming.map { session ->
                     CourseSessionEntity(
                         courseId = courseId,
                         dayOfWeek = session.dayOfWeek,
@@ -386,7 +449,6 @@ class TimetableRepositoryImpl @Inject constructor(
                     )
                 }
                 sessionDao.insertAll(sessions)
-                insertedCourses++
                 insertedSessions += sessions.size
             }
 
@@ -414,6 +476,10 @@ class TimetableRepositoryImpl @Inject constructor(
 
     override suspend fun countSessionsMissingLocation(semesterId: Long, ownerKey: String): Int =
         sessionDao.countMissingLocation(semesterId, ownerKey)
+
+    /** 时段身份：(星期, 起止节, 周次)。教室不算 —— 它本来就是要被教务改的东西。 */
+    private fun sessionKey(day: Int, start: Int, end: Int, weekMask: Long): String =
+        "$day-$start-$end-$weekMask"
 
     /** 只用于「编辑页回显」：把周次集合反推成最简单的那条规则。 */
     private fun guessRule(weeks: Set<Int>): WeekRuleType = when {

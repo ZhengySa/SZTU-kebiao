@@ -96,6 +96,7 @@ class SettingsViewModel @Inject constructor(
     private val accountStore: com.classflow.timetable.data.local.SztuAccountStore,
     pomodoroEngine: com.classflow.timetable.pomodoro.PomodoroEngine,
     private val autoSync: com.classflow.timetable.sync.AutoSyncBootstrap,
+    private val keepAlive: com.classflow.timetable.domain.usecase.SztuKeepAlive,
     private val autoSyncUseCase: com.classflow.timetable.domain.usecase.AutoSyncUseCase,
     @ApplicationContext private val context: android.content.Context,
 ) : ViewModel() {
@@ -189,6 +190,15 @@ class SettingsViewModel @Inject constructor(
 
     fun setBottomTabVisible(tab: NavTab, visible: Boolean) {
         viewModelScope.launch { settingsRepository.setBottomTabVisible(tab, visible) }
+    }
+
+    /** 「保持登录」：后台心跳 + 开到最大时立刻探一次，让用户马上知道有没有用。 */
+    fun setKeepAliveEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setKeepAliveEnabled(enabled)
+            com.classflow.timetable.sync.SessionKeepAliveScheduler.sync(context, enabled)
+            if (enabled) runCatching { keepAlive.run() }
+        }
     }
 
     fun setAutoSyncEnabled(enabled: Boolean) {
@@ -365,6 +375,11 @@ fun SettingsScreen(
                     palette = palette,
                     enabled = settings.autoSyncEnabled,
                     onChange = viewModel::setAutoSyncEnabled,
+                )
+                KeepAliveSwitchRow(
+                    palette = palette,
+                    enabled = settings.keepAliveEnabled,
+                    onChange = viewModel::setKeepAliveEnabled,
                 )
                 SyncNowRow(
                     palette = palette,
@@ -904,6 +919,47 @@ private fun AutoSyncSwitchRow(
                 Text("每周日自动同步", color = palette.textPrimary, fontSize = 15.sp)
                 Text(
                     "周日中午拉一次教务课表，调课直接改过来，不再问你",
+                    color = palette.textTertiary,
+                    fontSize = 11.sp,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onChange,
+                colors = SwitchDefaults.colors(checkedTrackColor = palette.accent),
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(start = 18.dp),
+            color = palette.textPrimary.copy(alpha = 0.06f),
+        )
+    }
+}
+
+/**
+ * 「保持登录」的开关行。
+ *
+ * 这一行解决的是最烦人的那种问题：什么也没干，只是隔了一节课再查成绩，又要输密码。
+ * 不是我们做错了什么 —— 学校那边的会话几十分钟就过期。既然它按"最后访问时间"算，
+ * 就定期去碰一下，别让它过期。
+ */
+@Composable
+private fun KeepAliveSwitchRow(
+    palette: GlassPalette,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("保持登录", color = palette.textPrimary, fontSize = 15.sp)
+                Text(
+                    "每 20 分钟给教务发个心跳（夜里不发），查成绩、看考试就不用反复登录",
                     color = palette.textTertiary,
                     fontSize = 11.sp,
                 )

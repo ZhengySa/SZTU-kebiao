@@ -2,6 +2,8 @@ package com.classflow.timetable.data.remote.sztu
 
 import com.classflow.timetable.domain.model.SlotSection
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 
 /**
@@ -20,6 +22,15 @@ import org.jsoup.parser.Parser
  * 一格里可能塞了好几门课，用 `----------------------` 分隔；
  * 而且一门跨 3 节的课会在多行里重复出现（第3-4节一行、第5节一行），
  * 所以**真实的节次区间以课程自己写的 [03-04-05节] 为准**，并据此去重。
+ *
+ * ## 1.1.0 重写：按表格几何位置放课，而不是"第几个格就是星期几"
+ *
+ * 以前是 `cells.drop(1).forEachIndexed { index, cell -> day = index + 1 }` ——
+ * 只要某一行多一个 / 少一个 `<td>`（合并单元格、周末列被隐藏、教务插了一列备注），
+ * 这一行之后**所有课都会整体错位一天**，看起来就是"时间地点全乱了"。
+ *
+ * 现在先把表头的「星期一…星期日」映射成列号，再按 `colspan` / `rowspan`
+ * 真正的表格布局逐列落位。结构再变，最多是某格认不出来，不会连累别人。
  */
 object ZfKbParser {
 
@@ -45,11 +56,27 @@ object ZfKbParser {
             "$name|$teacher|${weeks.sorted()}|$dayOfWeek|$startSlot-$endSlot|$room"
     }
 
+    /**
+     * 教务里「无课表课程」：这学期确实选了，但学校没排固定时间
+     * （工程实践、实习、网课这类）。
+     *
+     * 以前这些课被直接丢掉，用户翻课表看不到「工程项目实践1」，
+     * 只会觉得"App 漏了我的课"。它们进不了格子，但该进课程列表。
+     */
+    data class ZfNoScheduleCourse(
+        val name: String,
+        val teacher: String?,
+        val className: String?,
+        val category: String?,
+        val code: String?,
+    )
+
     data class ZfTimetable(
         val semesterKeys: List<String>,
         val currentSemester: String?,
         val slots: List<ZfSlot>,
         val entries: List<ZfEntry>,
+        val noScheduleCourses: List<ZfNoScheduleCourse> = emptyList(),
     ) {
         val maxWeek: Int get() = entries.maxOfOrNull { it.weeks.maxOrNull() ?: 0 } ?: 0
     }
@@ -57,50 +84,77 @@ object ZfKbParser {
     /** 分行占位符：用不可见控制字符，正文里不可能出现。 */
     private const val SEP = "\u0001"
 
-    private val SLOT_RANGE = Regex("""\((\d{2})(?:,(\d{2}))?小节\)""")
+    private val SLOT_RANGE = Regex("""\((\d{1,2})(?:,(\d{1,2}))?\s*小节\)""")
     private val TIME_RANGE = Regex("""(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})""")
-    private val WEEK_LINE = Regex("""^([\d,\-]+)\(周\)(?:\[([\d\-]+)节\])?$""")
-    private val SLOT_LIST = Regex("""^\[?([\d\-]+)节\]?$""")
+    private val WEEK_MARK = Regex("""([\d,\-]+)\s*\(?周\)?""")
+    private val SLOT_DECL = Regex("""\[([\d,\-]+)节\]""")
     private val DASH_LINE = Regex("""^-{4,}$""")
+
+    private val WEEKDAY_NAMES = listOf(
+        "星期一" to 1,
+        "星期二" to 2, "星期三" to 3, "星期四" to 4,
+        "星期五" to 5, "星期六" to 6, "星期日" to 7, "星期天" to 7,
+    )
 
     fun parse(html: String): ZfTimetable {
         val doc = Jsoup.parse(html)
         val table = doc.selectFirst("table#timetable")
             ?: error("没找到课表表格，可能登录状态已失效")
 
+        val dayByColumn = headerDays(table)
         val slots = sortedMapOf<Int, ZfSlot>()
-        val collected = mutableMapOf<String, ZfEntry>()
+        val collected = LinkedHashMap<String, ZfEntry>()
+
+        // rowspan 挂账：某一列被上一行的单元格占着，这一行的对应 td 要往后挪
+        val pending = HashMap<Int, Int>()
+        var lastRowStart = 1
+        var lastRowEnd = 1
 
         for (row in table.select("tr")) {
             val cells = row.children()
             if (cells.isEmpty()) continue
             val headText = cells[0].text()
+            val slotMatch = SLOT_RANGE.find(headText)
 
-            // 只有"第X节 (NN小节) HH:mm-HH:mm"这种行才是节次行，其它（表头、备注）跳过
-            val slotMatch = SLOT_RANGE.find(headText) ?: continue
-            val first = slotMatch.groupValues[1].toIntOrNull() ?: continue
+            // 只有"第X节 (NN小节) HH:mm-HH:mm"这种行才是节次行；表头、备注行直接跳过
+            if (slotMatch == null) continue
+
+            val rowStart = slotMatch.groupValues[1].toIntOrNull() ?: continue
             val second = slotMatch.groupValues[2].toIntOrNull()
-            val rowStart = first
-            val rowEnd = second ?: first
+            val rowEnd = second ?: rowStart
+            lastRowStart = rowStart
+            lastRowEnd = rowEnd
 
             val timeMatch = TIME_RANGE.find(headText)
             val startMin = timeMatch?.let { it.groupValues[1].toInt() * 60 + it.groupValues[2].toInt() }
             val endMin = timeMatch?.let { it.groupValues[3].toInt() * 60 + it.groupValues[4].toInt() }
-
             if (startMin != null && endMin != null) {
                 splitRow(rowStart, rowEnd, startMin, endMin).forEach { (index, range) ->
                     slots[index] = ZfSlot(index, range.first, range.second, sectionOf(range.first))
                 }
             }
 
-            cells.drop(1).forEachIndexed { index, cell ->
-                val dayOfWeek = index + 1
-                if (dayOfWeek > 7) return@forEachIndexed
-                cell.select("div.kbcontent").forEach { div ->
-                    parseBlocks(div.html(), dayOfWeek, rowStart, rowEnd).forEach { entry ->
+            // 按真实列号落位：始终从第 1 列（第一个教学日列）开始数
+            val queue = ArrayDeque(cells.drop(1))
+            var col = 1
+            while (col <= 7) {
+                val occupied = pending[col]
+                if (occupied != null) {
+                    if (occupied <= 1) pending.remove(col) else pending[col] = occupied - 1
+                    col++
+                    continue
+                }
+                val cell = queue.removeFirstOrNull() ?: break
+                val span = (cell.attr("colspan").toIntOrNull() ?: 1).coerceIn(1, 7)
+                val day = dayByColumn[col] ?: col.takeIf { it in 1..7 }
+                if (day != null) {
+                    parseCell(cell, day, rowStart, rowEnd) { entry ->
                         collected.putIfAbsent(entry.dedupeKey, entry)
                     }
                 }
+                val rowspan = cell.attr("rowspan").toIntOrNull() ?: 1
+                if (rowspan > 1) pending[col] = rowspan - 1
+                col += span
             }
         }
 
@@ -115,7 +169,60 @@ object ZfKbParser {
             currentSemester = currentSemester,
             slots = slots.values.toList(),
             entries = collected.values.sortedWith(compareBy({ it.startSlot }, { it.name })),
+            noScheduleCourses = parseNoScheduleCourses(doc),
         )
+    }
+
+    /**
+     * 表头里「星期一…星期日」在第几列。
+     *
+     * 拿不到就退回"第 1…7 列"，至少和以前的算法一致，不会比原来更差。
+     */
+    private fun headerDays(table: Element): Map<Int, Int> {
+        val header = table.select("tr").firstOrNull { row ->
+            row.text().contains("星期")
+        } ?: return emptyMap()
+
+        val result = HashMap<Int, Int>()
+        var col = 0
+        header.children().forEach { cell ->
+            val text = cell.text()
+            WEEKDAY_NAMES.firstOrNull { text.contains(it.first) }?.let { result[col] = it.second }
+            col += (cell.attr("colspan").toIntOrNull() ?: 1).coerceIn(1, 7)
+        }
+        return result
+    }
+
+    private fun parseCell(
+        cell: Element,
+        dayOfWeek: Int,
+        rowStart: Int,
+        rowEnd: Int,
+        collect: (ZfEntry) -> Unit,
+    ) {
+        var found = false
+        cell.select("div.kbcontent").forEach { div ->
+            parseBlocks(div.html(), dayOfWeek, rowStart, rowEnd).forEach { entry ->
+                collect(entry)
+                found = true
+            }
+        }
+        if (found) return
+
+        // 有的部署只渲染简化块 kbcontent1（没有教师、没有 [03-04-05节]）。
+        // 以前只认 kbcontent，遇到这种页面就是整张课表全空。
+        cell.select("div.kbcontent1").forEach { div ->
+            parseBlocks(div.html(), dayOfWeek, rowStart, rowEnd).forEach { entry ->
+                collect(entry)
+                found = true
+            }
+        }
+        if (found) return
+
+        // 再退一步：课程直接写在 td 里，没有任何 div 容器
+        if (cell.select("div.kbcontent, div.kbcontent1").isEmpty()) {
+            parseBlocks(cell.html(), dayOfWeek, rowStart, rowEnd).forEach(collect)
+        }
     }
 
     /**
@@ -168,20 +275,24 @@ object ZfKbParser {
         rowStart: Int,
         rowEnd: Int,
     ): ZfEntry? {
-        val weekIndex = lines.indexOfFirst { it.contains("(周)") }
+        val weekIndex = lines.indexOfFirst { looksLikeWeekLine(it) }
         if (weekIndex < 1) return null
 
-        val weekLine = lines[weekIndex]
-        val weekMatch = WEEK_LINE.find(weekLine.replace(" ", ""))
-            ?: Regex("""([\d,\-]+)\(周\)""").find(weekLine.replace(" ", ""))
-            ?: return null
-        val weeks = parseWeeks(weekMatch.groupValues[1])
+        val weekLine = lines[weekIndex].replace(" ", "")
+        val weekMatch = WEEK_MARK.find(weekLine) ?: return null
+        var weeks = parseWeeks(weekMatch.groupValues[1])
+        // 「1-16周(单)」这种：单双周已经写在周次里，解析完再筛一遍
+        if (weekLine.contains("单周") || weekLine.contains("(单)")) {
+            weeks = weeks.filter { it % 2 == 1 }.toSet()
+        } else if (weekLine.contains("双周") || weekLine.contains("(双)")) {
+            weeks = weeks.filter { it % 2 == 0 }.toSet()
+        }
         if (weeks.isEmpty()) return null
 
         // 节次：优先用课程自己声明的 [03-04-05节]
-        val declaredSlots = SLOT_LIST.find(weekLine.replace(" ", "").substringAfter(")"))
+        val declaredSlots = SLOT_DECL.find(weekLine.substringAfter("周"))
             ?.groupValues?.get(1)
-            ?.split('-')
+            ?.split('[', ',', '-', ' ')
             ?.mapNotNull { it.toIntOrNull() }
             ?.filter { it > 0 }
             .orEmpty()
@@ -190,8 +301,8 @@ object ZfKbParser {
 
         // 周次行之前的字段顺序是：课程名 → (教学班) → 教师。
         // 但"教学班"和"教师"都可能缺，所以不能死按位置取，按形态判断更稳。
-        val name = lines.first().trim().takeIf { it.isNotEmpty() } ?: return null
-        if (name.isBlank() || name == "\u00A0") return null
+        val name = lines.first().trim()
+        if (!looksLikeCourseName(name)) return null
 
         val headLines = lines.subList(1, weekIndex)
         val classLine = headLines.firstOrNull { it.startsWith("(") && it.endsWith(")") }
@@ -223,6 +334,64 @@ object ZfKbParser {
             room = room,
             building = building,
         )
+    }
+
+    /** 一行里既有"周"、又有周次数字，才算周次行。 */
+    private fun looksLikeWeekLine(line: String): Boolean =
+        line.contains("周") &&
+            !line.startsWith("【") &&
+            WEEK_MARK.find(line.replace(" ", "")) != null
+
+    private fun looksLikeCourseName(name: String): Boolean {
+        if (name.isBlank() || name == "\u00A0") return false
+        if (name.startsWith("【") || name.startsWith("(")) return false
+        if (name.startsWith("通知单") || name.startsWith("班级") || name.startsWith("备注")) return false
+        if (name.contains("周次") || name.contains("节次")) return false
+        if (DASH_LINE.matches(name)) return false
+        return name.length <= 60
+    }
+
+    /**
+     * 「无课表课程」：dataTables 这张表里列了、但课表格子里没有的课。
+     *
+     * 只取课程名/教师/教学班/课程性质，不造假时段 ——
+     * 它们的正确状态是「这学期有这门课，但没有固定上课时间」，不是"漏了"。
+     */
+    private fun parseNoScheduleCourses(doc: Document): List<ZfNoScheduleCourse> {
+        val table = doc.selectFirst("table#dataTables") ?: return emptyList()
+        if (!table.text().contains("无课表课程")) return emptyList()
+
+        val rows = table.select("tr")
+        val header = rows.firstOrNull { row ->
+            row.children().any { it.text().contains("课程名称") }
+        } ?: return emptyList()
+
+        val headers = header.children().map { it.text().trim() }
+        fun indexOf(vararg keys: String): Int =
+            headers.indexOfFirst { h -> keys.any { h.contains(it) } }
+
+        val nameIdx = indexOf("课程名称")
+        if (nameIdx < 0) return emptyList()
+        val teacherIdx = indexOf("授课教师", "教师")
+        val classIdx = indexOf("上课班级", "班级")
+        val categoryIdx = indexOf("课程性质")
+        val codeIdx = indexOf("课程编号", "课程号")
+
+        return rows.dropWhile { it !== header }
+            .drop(1)
+            .mapNotNull { row ->
+                val cells = row.children().map { it.text().trim() }
+                val name = cells.getOrNull(nameIdx)?.takeIf { looksLikeCourseName(it) }
+                    ?: return@mapNotNull null
+                ZfNoScheduleCourse(
+                    name = name,
+                    teacher = cells.getOrNull(teacherIdx)?.takeIf { it.isNotBlank() && it != "-" },
+                    className = cells.getOrNull(classIdx)?.takeIf { it.isNotBlank() && it != "-" },
+                    category = cells.getOrNull(categoryIdx)?.takeIf { it.isNotBlank() && it != "-" },
+                    code = cells.getOrNull(codeIdx)?.takeIf { it.isNotBlank() && it != "-" },
+                )
+            }
+            .distinctBy { it.name }
     }
 
     internal fun parseWeeks(raw: String): Set<Int> {

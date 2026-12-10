@@ -19,7 +19,32 @@ import com.classflow.timetable.domain.imports.ImportedSession
  */
 internal object SztuCourseAggregator {
 
-    fun aggregate(entries: List<ZfKbParser.ZfEntry>): List<ImportedCourse> =
+    fun aggregate(
+        entries: List<ZfKbParser.ZfEntry>,
+        noSchedule: List<ZfKbParser.ZfNoScheduleCourse> = emptyList(),
+    ): List<ImportedCourse> {
+        val scheduled = aggregateScheduled(entries)
+        if (noSchedule.isEmpty()) return scheduled
+        val known = scheduled.map { it.name }.toSet()
+        val extras = noSchedule
+            .filter { it.name !in known }
+            .map { course ->
+                ImportedCourse(
+                    name = course.name,
+                    teacher = course.teacher,
+                    note = buildString {
+                        append("无课表课程")
+                        course.category?.takeIf { it.isNotBlank() }?.let { append("（").append(it).append("）") }
+                        course.className?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
+                    },
+                    sessions = emptyList(),
+                    scheduled = false,
+                )
+            }
+        return scheduled + extras
+    }
+
+    private fun aggregateScheduled(entries: List<ZfKbParser.ZfEntry>): List<ImportedCourse> =
         entries
             .groupBy { it.name }
             .map { (name, group) ->

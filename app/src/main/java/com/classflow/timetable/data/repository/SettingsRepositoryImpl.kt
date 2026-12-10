@@ -38,6 +38,7 @@ class SettingsRepositoryImpl @Inject constructor(
         val homeTab = stringPreferencesKey("home_tab")
         val bottomTabs = stringPreferencesKey("bottom_tabs")
         val autoSyncEnabled = booleanPreferencesKey("auto_sync_enabled")
+        val keepAliveEnabled = booleanPreferencesKey("keep_alive_enabled")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -54,6 +55,7 @@ class SettingsRepositoryImpl @Inject constructor(
                 homeTab = NavTab.safeOf(prefs[Keys.homeTab]) ?: NavTab.TODAY,
                 bottomTabs = NavTab.decode(prefs[Keys.bottomTabs]),
                 autoSyncEnabled = prefs[Keys.autoSyncEnabled] ?: true,
+                keepAliveEnabled = prefs[Keys.keepAliveEnabled] ?: true,
             )
         }
 
@@ -81,6 +83,10 @@ class SettingsRepositoryImpl @Inject constructor(
 
     override suspend fun setHomeTab(tab: NavTab) {
         context.dataStore.edit { it[Keys.homeTab] = tab.name }
+    }
+
+    override suspend fun setKeepAliveEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.keepAliveEnabled] = enabled }
     }
 
     override suspend fun setAutoSyncEnabled(enabled: Boolean) {

@@ -75,16 +75,20 @@ class AutoSyncUseCase @Inject constructor(
             }
         }
 
-        val client = sync.restoreClient(OwnerKey.SELF)
-        if (!client.hasValidSession()) {
-            return Result.NeedsLogin("学校登录已过期，重新登录一次就好，之后继续自动更新。")
-        }
+        // 会话掉了不代表没救：统一认证那边可能还活着，先静默续一次再判断
+        val client = sync.restoreReady(OwnerKey.SELF)
+            ?: return Result.NeedsLogin("学校登录已过期，重新登录一次就好，之后继续自动更新。")
+
+        // 顺手把这次续期/请求刷新的 Cookie 落盘，下一次能少一次重新登录
+        sync.rememberCookies(client, OwnerKey.SELF)
 
         val snapshot = runCatching { sync.snapshot(client, null, OwnerKey.SELF) }
             .getOrElse { failure ->
                 val message = failure.message.orEmpty()
                 // 抓课表时才发现会话失效，也算"要登录"，别让人以为是网络坏了
-                return if (message.contains("登录") || message.contains("课表表格")) {
+                return if (failure is com.classflow.timetable.data.remote.sztu.SessionExpiredException ||
+                    message.contains("登录") || message.contains("课表表格")
+                ) {
                     Result.NeedsLogin("学校登录已失效，重新登录一次就好。")
                 } else {
                     Result.Failed(message.ifBlank { "读取课表失败，检查一下网络再试。" })

@@ -107,9 +107,16 @@ class SztuLoginViewModel @Inject constructor(
                 },
             )
 
+            val hasSaved = if (targetKey == OwnerKey.PARTNER) {
+                accountStore.savedPartnerCookies().isNotBlank()
+            } else {
+                accountStore.savedCookies().isNotBlank()
+            }
             runCatching {
                 val c = client ?: sync.restoreClient(targetKey).also { client = it }
-                if (c.hasValidSession()) {
+                // 会话掉了先试静默续期：统一认证的会话往往比教务活得久，
+                // 能续上就不该让用户再输一次密码和验证码
+                if (c.hasValidSession() || (hasSaved && c.trySilentRecovery())) {
                     loadTimetable(c)
                     true
                 } else {

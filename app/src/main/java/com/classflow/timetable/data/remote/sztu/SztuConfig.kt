@@ -36,6 +36,14 @@ object SztuConfig {
     /** 学期理论课表。带 ?xnxq01id=2026-2027-1 可指定学期。 */
     const val TIMETABLE = "https://jwxt.sztu.edu.cn/jsxsd/xskb/xskb_list.do"
 
+    /**
+     * 教务系统主框架页。
+     *
+     * 只干一件事：当"会话还活着吗"的探针。会话有效时它是个很小的框架页，
+     * 过期时掉到正方登录页 —— 用来保活比每次拖一整张课表轻得多。
+     */
+    const val JWXT_MAIN = "https://jwxt.sztu.edu.cn/jsxsd/framework/xsMain.htmlx"
+
     /** 教学周历：用来算真正的开学日期（第 1 周的星期一）。注意这条 URL 没有 .do 后缀。 */
     const val CALENDAR = "https://jwxt.sztu.edu.cn/jsxsd/jxzl/jxzl_query"
 

@@ -180,6 +180,9 @@ interface ImportSourceDao {
     @Query("SELECT * FROM import_source WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): ImportSourceEntity?
 
+    @Query("SELECT * FROM import_source")
+    suspend fun getAll(): List<ImportSourceEntity>
+
     @Insert
     suspend fun insert(entity: ImportSourceEntity): Long
 }

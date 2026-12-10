@@ -70,8 +70,8 @@ class RoomRepairUseCase @Inject constructor(
         accountStore.markRoomRepairAttempt()
 
         return runCatching {
-            val client = sync.restoreClient(OwnerKey.SELF)
-            // 直接抓课表：会话过期会抛 SessionExpiredException，比先探一次会话少跑一趟
+            // 会话掉了先试静默续期；续不上才让它抛 SessionExpiredException，走"要登录"那条分支
+            val client = sync.restoreReady(OwnerKey.SELF) ?: throw SessionExpiredException()
             val snapshot = sync.snapshot(client, null, OwnerKey.SELF)
             val preview = sync.preview(snapshot)
             if (preview.isEmpty) return RoomRepairResult.Failed("教务返回的课表是空的，先没动本地数据")

@@ -47,6 +47,8 @@ class SztuAccountStore @Inject constructor(
         // 上次「每周日自动同步」的时间。单独记，不能复用 LAST_SYNC：
         // 用户周中手动同步过一次并不代表这周的自动同步已经做过了。
         val AUTO_SYNC_AT = longPreferencesKey("sztu_auto_sync_at")
+        // 上次「保活探针」的时间。用它节流，避免回一次前台就敲一次教务。
+        val KEEP_ALIVE_AT = longPreferencesKey("sztu_keepalive_at")
         // 情侣课表：只记「谁的课表 + 会话」，不记密码
         val PARTNER_USERNAME = stringPreferencesKey("sztu_partner_username")
         val PARTNER_COOKIES = stringPreferencesKey("sztu_partner_cookies")
@@ -94,6 +96,13 @@ class SztuAccountStore @Inject constructor(
         dataStore.edit { prefs -> prefs[Keys.ROOM_REPAIR_AT] = at }
     }
 
+    /** 上次保活探针的时间戳（0 表示从没跑过）。 */
+    suspend fun lastKeepAliveAt(): Long = dataStore.data.first()[Keys.KEEP_ALIVE_AT] ?: 0L
+
+    suspend fun markKeepAlive(at: Long = System.currentTimeMillis()) {
+        dataStore.edit { prefs -> prefs[Keys.KEEP_ALIVE_AT] = at }
+    }
+
     suspend fun saveLogin(
         username: String,
         password: String?,
@@ -129,6 +138,7 @@ class SztuAccountStore @Inject constructor(
         dataStore.edit { prefs ->
             prefs.remove(Keys.COOKIES)
             prefs.remove(Keys.LAST_SYNC)
+            prefs.remove(Keys.KEEP_ALIVE_AT)
         }
     }
 
@@ -151,6 +161,13 @@ class SztuAccountStore @Inject constructor(
 
     suspend fun savedPartnerSemester(): String = dataStore.data.first()[Keys.PARTNER_SEMESTER].orEmpty()
 
+    /** TA 的会话被教务刷新过就存回去。 */
+    suspend fun refreshPartnerCookies(cookies: String) {
+        if (cookies.isBlank()) return
+        if (dataStore.data.first()[Keys.PARTNER_COOKIES] == cookies) return
+        dataStore.edit { prefs -> prefs[Keys.PARTNER_COOKIES] = cookies }
+    }
+
     suspend fun savePartnerLogin(username: String) {
         dataStore.edit { prefs -> prefs[Keys.PARTNER_USERNAME] = username.trim() }
     }
@@ -168,8 +185,7 @@ class SztuAccountStore @Inject constructor(
         }
     }
 
-    /** 清除 TA 的会话（不动自己的登录状态）。 */
-    suspend fun forgetPartnerSession() {
+    /** 清除 TA 的会话（不动自己的登录状态）。 */    suspend fun forgetPartnerSession() {
         dataStore.edit { prefs ->
             prefs.remove(Keys.PARTNER_COOKIES)
             prefs.remove(Keys.PARTNER_LAST_SYNC)
